@@ -384,10 +384,13 @@ def new_pong_frame(service_id: int) -> Frame:
 def new_ack_frame(inbound: Frame, *, ok: bool = True) -> Frame:
     code = 200 if ok else 500
     return Frame(
-        method=inbound.method,
+        seq_id=inbound.seq_id,
+        log_id=inbound.log_id,
         service=inbound.service,
+        method=inbound.method,
         headers=list(inbound.headers),
         payload=f'{{"code":{code},"headers":null,"data":null}}'.encode("utf-8"),
+        log_id_new=inbound.log_id_new,
     )
 
 
@@ -2035,6 +2038,14 @@ class FeishuChannel:
 
         with ws:
             ready()
+            log.info(
+                "feishu ws: connected inst=%s app=%s service_id=%s ping=%ss bot_open_id=%s",
+                self.info.id,
+                self.app_key,
+                endpoint.service_id,
+                int(endpoint.ping_interval_sec),
+                self.bot_open_id,
+            )
             ping_thread = threading.Thread(target=ping_loop, name=f"feishu-ping-{self.info.id}", daemon=True)
             ping_thread.start()
             last_rx = time.monotonic()
@@ -2095,6 +2106,14 @@ class FeishuChannel:
                 return
             payload = assembled or b""
 
+        event_type = peek_event_type(payload)
+        log.info(
+            "feishu ws: data frame inst=%s type=%s event_type=%s",
+            self.info.id,
+            frame.header_value(HEADER_TYPE),
+            event_type,
+        )
+
         try:
             decoded = decode_event(payload, self.info.id, self.bot_open_id, self.bot_union_id)
         except Exception as error:  # noqa: BLE001
@@ -2103,9 +2122,7 @@ class FeishuChannel:
             return
 
         if decoded is None:
-            et = peek_event_type(payload)
-            if et and et != "im.message.receive_v1":
-                log.debug("feishu ws: ignoring unhandled event %s", et)
+            log.info("feishu ws: ignored event inst=%s event_type=%s", self.info.id, event_type)
             write_frame(new_ack_frame(frame, ok=True))
             return
 
