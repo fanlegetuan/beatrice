@@ -86,7 +86,7 @@ export default defineConfig({
           { text: '收件箱与通知', link: '/team/inbox' },
           { text: 'Skills', link: '/team/skills' },
           { text: '团队模板与复制', link: '/team/templates' },
-          { text: '接入钉钉 / 泛微 E10', link: '/team/channels' },
+          { text: '接入钉钉 / 泛微 E10 / 飞书', link: '/team/channels' },
           { text: '用量与额度', link: '/team/usage' },
           { text: '让 AI 帮你管团队空间', link: '/team/ai-ops' },
           { text: '命令面板与快捷键', link: '/team/shortcuts' },

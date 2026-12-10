@@ -45,6 +45,14 @@
 
 ### 飞书
 
-- 在飞书开放平台创建企业自建应用 → 开启 **机器人** 能力 → 开通消息与媒体权限（如 `im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`、`im:resource`、`im:chat:readonly`、`contact:user.base:readonly`）。
-- **先在 Beatrice 开启飞书渠道并连接机器人（确保长连接状态为「已连接」）**，再到飞书开放平台「事件与回调」选择 **使用长连接接收事件** 并订阅 `im.message.receive_v1`（接收消息），最后发布应用版本。
-- 支持私聊、群聊 @、话题内回复、引用消息与合并转发内容解析、图片与文件双向收发、`Typing` 处理中表情回执，以及 `/issue` 结果和附件自动回传原会话。
+1. **创建应用并开通权限**：在[飞书开放平台](https://open.feishu.cn/app)创建**企业自建应用** → 开启**机器人**能力 → 在「权限管理」开通以下权限：
+   - 消息收发：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:readonly`、`im:message:send_as_bot`
+   - 媒体、表情与上下文：`im:resource`（图片/文件收发）、`im:message.reactions:write_only`（`Typing` 处理中表情回执）、`im:chat:read`（群名读取）、`contact:contact.base:readonly`（成员姓名读取）
+2. **先在 Beatrice 建立长连接**：在管理端「平台设置 → 聊天工具渠道」启用飞书，并填入 `App ID`（Client ID）与 `App Secret`（Client Secret）连接目标数字员工，确认状态变为**已连接**。
+3. **配置长连接事件订阅**：回到飞书开放平台「事件与回调 → 事件配置」，将订阅方式设为**使用长连接接收事件**并保存，添加事件 **`im.message.receive_v1`（接收消息）**。
+4. **设置可用范围并发布版本**：在「版本管理与发布」创建版本，将**可用范围**设为需要使用的部门/成员或全员并提交发布（企业管理员也可在飞书管理后台「应用管理」里直接修改可用范围）。每次修改权限、事件或可用范围后，都必须发布新版本才会生效。
+
+**多人使用与注意事项：**
+- **支持多人绑定**：同一飞书机器人可供多名同事各自绑定（每人首次私聊或在群里 @ 机器人时会收到专属绑定链接）。除飞书应用**可用范围**外，对方还需已加入该数字员工所在的团队空间，并拥有该数字员工的调用权限。
+- **避免多端共用同一个 App ID**：飞书长连接模式下事件按连接随机分发；如果同一 App ID 同时连着其他机器人进程，消息会被分流。建议为 Beatrice 使用独立自建应用（或重置 App Secret 断开旧连接）。
+- **能力说明**：支持私聊、群聊 @、话题内回复、引用消息与合并转发内容解析、图片与文件双向收发、`Typing` 处理中表情回执，以及 `/issue` 任务结果和附件自动回传原会话；国际版 Lark 可在配置中传入 `region: "lark"`。
