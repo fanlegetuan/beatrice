@@ -1897,7 +1897,7 @@ class FeishuChannel:
                     try:
                         img_key = upload_image(self.app_key, self.app_secret, f.filename, data, api_base=self.api_base)
                         content = json_codec.dump_text({"image_key": img_key})
-                        _, reply_to = _send_with_reply_fallback(
+                        _, used_reply = _send_with_reply_fallback(
                             self.app_key,
                             self.app_secret,
                             out.chat_id,
@@ -1907,6 +1907,8 @@ class FeishuChannel:
                             in_thread=in_thread,
                             api_base=self.api_base,
                         )
+                        if not used_reply:
+                            reply_to = ""
                         continue
                     except ApiError as error:
                         if not (400 <= error.status < 500 or error.code != 0):
@@ -1914,7 +1916,7 @@ class FeishuChannel:
                 file_key, ftype = upload_file(self.app_key, self.app_secret, f.filename, data, api_base=self.api_base)
                 msg_type = "media" if ftype == "mp4" else ("audio" if ftype == "opus" else "file")
                 content = json_codec.dump_text({"file_key": file_key})
-                _, reply_to = _send_with_reply_fallback(
+                _, used_reply = _send_with_reply_fallback(
                     self.app_key,
                     self.app_secret,
                     out.chat_id,
@@ -1924,6 +1926,8 @@ class FeishuChannel:
                     in_thread=in_thread,
                     api_base=self.api_base,
                 )
+                if not used_reply:
+                    reply_to = ""
             except Exception as error:  # noqa: BLE001
                 failed = True
                 log.warning("feishu: reply file %s not delivered: %s", f.blob_id, error)
@@ -2019,22 +2023,24 @@ class FeishuChannel:
                 ws.send(raw)
 
         def ping_loop() -> None:
+            send_now = True
             while not stop.is_set() and not conn_closed.is_set():
+                if send_now:
+                    try:
+                        write_frame(new_ping_frame(endpoint.service_id))
+                    except Exception as error:  # noqa: BLE001
+                        log.debug("feishu ws: ping write failed (%s): %s", self.info.id, error)
+                        try:
+                            ws.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
                 interval = max(ping_interval[0], 5.0)
                 if ping_wakeup.wait(interval):
                     ping_wakeup.clear()
+                    send_now = False
                     continue
-                if stop.is_set() or conn_closed.is_set():
-                    break
-                try:
-                    write_frame(new_ping_frame(endpoint.service_id))
-                except Exception as error:  # noqa: BLE001
-                    log.debug("feishu ws: ping write failed (%s): %s", self.info.id, error)
-                    try:
-                        ws.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return
+                send_now = True
 
         with ws:
             ready()

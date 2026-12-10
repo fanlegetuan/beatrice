@@ -599,3 +599,44 @@ def test_lark_region_and_extra_behaviors(fake: FakeFeishu) -> None:
         assert dec_fwd.msg.has_selected_context is True
     finally:
         fs.http_request = old_req
+
+
+def test_send_files_multi_attachment_preserves_reply_to_and_fallback(fake: FakeFeishu) -> None:
+    _, channel = _setup_feishu(fake)
+
+    blobs = {
+        "b_img": PNG,
+        "b_pdf": b"%PDF-1.4",
+    }
+    files = [
+        ce.FileRef("b_img", "pic.png", "image/png", len(PNG)),
+        ce.FileRef("b_pdf", "doc.pdf", "application/pdf", len(b"%PDF-1.4")),
+    ]
+    channel.send_files(
+        ce.OutboundMessage(chat_id="oc_p1", text="", reply_to="om_in_99", sender_id="ou_alice"),
+        files,
+        blobs.__getitem__,
+    )
+    last_two = fake.sent()[-2:]
+    assert [m["path"] for m in last_two] == [
+        "/open-apis/im/v1/messages/om_in_99/reply",
+        "/open-apis/im/v1/messages/om_in_99/reply",
+    ]
+    assert [m["msg_type"] for m in last_two] == ["image", "file"]
+
+    fake.reply_error_code = 230072
+    channel.send_files(
+        ce.OutboundMessage(chat_id="oc_p1", text="", reply_to="om_in_100", sender_id="ou_alice"),
+        files,
+        blobs.__getitem__,
+    )
+    fallback_two = fake.sent()[-2:]
+    assert [m["path"] for m in fallback_two] == [
+        "/open-apis/im/v1/messages?receive_id_type=chat_id",
+        "/open-apis/im/v1/messages?receive_id_type=chat_id",
+    ]
+    reply_attempts = [
+        call for call in fake.calls
+        if call[0] == "POST" and call[1] == "/open-apis/im/v1/messages/om_in_100/reply"
+    ]
+    assert len(reply_attempts) == 1
