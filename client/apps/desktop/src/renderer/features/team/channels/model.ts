@@ -4,8 +4,8 @@
  */
 import { teamApi } from '../api';
 
-export type ChannelType = 'dingtalk' | 'weaver';
-export const CHANNEL_TYPES: readonly ChannelType[] = ['dingtalk', 'weaver'];
+export type ChannelType = 'dingtalk' | 'weaver' | 'feishu';
+export const CHANNEL_TYPES: readonly ChannelType[] = ['dingtalk', 'weaver', 'feishu'];
 
 export interface ChannelField {
   key: string;

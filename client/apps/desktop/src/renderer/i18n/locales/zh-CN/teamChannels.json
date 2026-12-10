@@ -1,7 +1,8 @@
 {
   "platform": {
     "dingtalk": "钉钉",
-    "weaver": "泛微 E10"
+    "weaver": "泛微 E10",
+    "feishu": "飞书"
   },
   "state": {
     "connected": "已连接",
@@ -17,7 +18,8 @@
   },
   "connectHint": {
     "dingtalk": "在钉钉开放平台建企业内部应用、开启 Stream 模式机器人，把凭证填进来。",
-    "weaver": "在 E10 后台「机器人设置」建组织级机器人，填它的 Token 和自定义回调里的密钥。"
+    "weaver": "在 E10 后台「机器人设置」建组织级机器人，填它的 Token 和自定义回调里的密钥。",
+    "feishu": "在飞书开放平台建企业自建应用并开启机器人，填入 App ID 和 App Secret（连接后再到飞书开启长连接订阅）。"
   },
   "callbackUrl": "在 E10 机器人的「自定义回调」里填这个地址：",
   "connectTitle": "连接{{platform}}",

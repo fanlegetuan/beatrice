@@ -152,7 +152,7 @@ def test_admin_switch_needs_public_url_and_bools(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ControlPlaneError, match="public base URL"):
         h.service.set_channel_settings({"weaver": True})
     assert h.service.channel_settings_view() == {
-        "dingtalk": False, "weaver": False, "public_base_url_configured": False,
+        "dingtalk": False, "weaver": False, "feishu": False, "public_base_url_configured": False,
         "weaver_bridge_token_configured": False, "weaver_bridge_token_fingerprint": None}
     h.service.apply_platform_settings({"public_base_url": "http://cp.example/"})
     with pytest.raises(ControlPlaneError, match="true or false"):

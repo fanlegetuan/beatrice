@@ -1,7 +1,8 @@
 {
   "platform": {
     "dingtalk": "DingTalk",
-    "weaver": "Weaver E10"
+    "weaver": "Weaver E10",
+    "feishu": "Feishu / Lark"
   },
   "state": {
     "connected": "接続済み",
@@ -17,7 +18,8 @@
   },
   "connectHint": {
     "dingtalk": "DingTalk オープンプラットフォームで社内アプリと Stream モードのロボットを作成し、認証情報を入力してください。",
-    "weaver": "E10 管理画面の「ロボット設定」で組織ロボットを作成し、トークンとカスタムコールバックのシークレットを入力してください。"
+    "weaver": "E10 管理画面の「ロボット設定」で組織ロボットを作成し、トークンとカスタムコールバックのシークレットを入力してください。",
+    "feishu": "Feishu / Lark オープンプラットフォームで自社アプリとボット機能を作成し、App ID と App Secret を入力してください。"
   },
   "callbackUrl": "E10 ロボットの「カスタムコールバック」にこのアドレスを入力してください：",
   "connectTitle": "{{platform}} に接続",

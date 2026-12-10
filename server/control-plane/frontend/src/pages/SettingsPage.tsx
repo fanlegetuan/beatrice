@@ -27,6 +27,7 @@ import { EmptyState, ErrorBar, RelTime, Section, SettingsRow, Stat, Stats, Statu
 import { IconBox, IconLayers, IconRefresh, IconSpark } from "../icons";
 import { enumLabel } from "../labels";
 import { LIMITS } from "../fieldLimits";
+import ChannelInstallationsSection from "./settings/ChannelInstallationsSection";
 import {
   AUTH_LABELS,
   Note,
@@ -108,7 +109,7 @@ function toForm(settings: ControlSettings | null, ldap: LdapSettings | null = nu
     gitlabToken: "",
     clearGitlabToken: false,
     ldap: toLdapForm(ldap),
-    channels: { dingtalk: channels?.dingtalk === true, weaver: channels?.weaver === true },
+    channels: { dingtalk: channels?.dingtalk === true, weaver: channels?.weaver === true, feishu: channels?.feishu === true },
     weaverBridgeToken: "",
   };
 }
@@ -560,34 +561,47 @@ export default function SettingsPage() {
       )}
 
       {section === "channels" && (
-        <Section title="聊天工具渠道" flush>
-          {channelsError && <ErrorBar onRetry={() => void loadChannels()}>{channelsError}</ErrorBar>}
-          <SettingsRow label="钉钉" desc="支持私聊和群聊 @。">
-            <Switch label="钉钉" checked={form.channels.dingtalk} onChange={(value) => setForm((current) => ({ ...current, channels: { ...current.channels, dingtalk: value } }))} />
-          </SettingsRow>
-          <SettingsRow label="泛微 E10" desc="需要部署 E10 桥接插件。">
-            <Switch label="泛微 E10" checked={form.channels.weaver} onChange={(value) => setForm((current) => ({ ...current, channels: { ...current.channels, weaver: value } }))} />
-          </SettingsRow>
-          <SettingsRow
-            label="泛微桥接令牌"
-            desc={`填入 E10 插件配置 beatrice.bridge.token，至少 16 位。${channels ? ` ${secretDesc(channels.weaver_bridge_token_configured, channels.weaver_bridge_token_fingerprint)}` : ""}`}
-          >
-            <SecretInput label="泛微桥接令牌" value={form.weaverBridgeToken} configured={Boolean(channels?.weaver_bridge_token_configured)} clearing={false} onChange={(value) => setField("weaverBridgeToken", value)} />
-          </SettingsRow>
-          {channels && !channels.public_base_url_configured && !saved.publicUrl ? (
-            <Note tone="warn">请先填写「对外访问地址」，供成员首次关联 Beatrice 账号。</Note>
-          ) : (
-            <>
-              <Note>关闭渠道会暂停机器人消息处理，重新开启后恢复。机器人连接在客户端员工详情「能力 → 集成」管理。</Note>
-              {form.channels.weaver && saved.publicUrl && (
-                <Note>
-                  泛微 E10 桥接插件的 beatrice.bridge.url 填 <code>{saved.publicUrl.replace(/\/+$/, "")}</code>；机器人「自定义回调」的地址填{" "}
-                  <code>{saved.publicUrl.replace(/\/+$/, "")}/team/hooks/weaver/callback</code>。钉钉走 Stream 长连接，不用配回调，但控制面要能访问 api.dingtalk.com。
-                </Note>
-              )}
-            </>
-          )}
-        </Section>
+        <>
+          <Section title="聊天工具渠道" flush>
+            {channelsError && <ErrorBar onRetry={() => void loadChannels()}>{channelsError}</ErrorBar>}
+            <SettingsRow label="飞书" desc="支持私聊、群聊 @、图片文件收发与任务联动，使用长连接模式。">
+              <Switch label="飞书" checked={form.channels.feishu} onChange={(value) => setForm((current) => ({ ...current, channels: { ...current.channels, feishu: value } }))} />
+            </SettingsRow>
+            <SettingsRow label="钉钉" desc="支持私聊和群聊 @。">
+              <Switch label="钉钉" checked={form.channels.dingtalk} onChange={(value) => setForm((current) => ({ ...current, channels: { ...current.channels, dingtalk: value } }))} />
+            </SettingsRow>
+            <SettingsRow label="泛微 E10" desc="需要部署 E10 桥接插件。">
+              <Switch label="泛微 E10" checked={form.channels.weaver} onChange={(value) => setForm((current) => ({ ...current, channels: { ...current.channels, weaver: value } }))} />
+            </SettingsRow>
+            <SettingsRow
+              label="泛微桥接令牌"
+              desc={`填入 E10 插件配置 beatrice.bridge.token，至少 16 位。${channels ? ` ${secretDesc(channels.weaver_bridge_token_configured, channels.weaver_bridge_token_fingerprint)}` : ""}`}
+            >
+              <SecretInput label="泛微桥接令牌" value={form.weaverBridgeToken} configured={Boolean(channels?.weaver_bridge_token_configured)} clearing={false} onChange={(value) => setField("weaverBridgeToken", value)} />
+            </SettingsRow>
+            {channels && !channels.public_base_url_configured && !saved.publicUrl ? (
+              <Note tone="warn">请先填写「对外访问地址」，供成员首次关联 Beatrice 账号。</Note>
+            ) : (
+              <>
+                <Note>关闭渠道会暂停机器人消息处理，重新开启后恢复。也可以在下方直接连接和管理机器人，或在客户端员工详情「能力 → 集成」管理。</Note>
+                {form.channels.feishu && (
+                  <Note>
+                    飞书走 WebSocket 长连接，无需公网回调地址。配置顺序：先在飞书开放平台创建企业自建应用、开启「机器人」能力并授予消息权限（<code>im:message</code> 等）→{" "}
+                    <b>先在下方连接机器人让长连接显示「已连接」</b> → 再回飞书「事件与回调」选择「使用长连接接收事件」并添加{" "}
+                    <code>im.message.receive_v1</code> → 发布版本即可使用。
+                  </Note>
+                )}
+                {form.channels.weaver && saved.publicUrl && (
+                  <Note>
+                    泛微 E10 桥接插件的 beatrice.bridge.url 填 <code>{saved.publicUrl.replace(/\/+$/, "")}</code>；机器人「自定义回调」的地址填{" "}
+                    <code>{saved.publicUrl.replace(/\/+$/, "")}/team/hooks/weaver/callback</code>。钉钉走 Stream 长连接，不用配回调，但控制面要能访问 api.dingtalk.com。
+                  </Note>
+                )}
+              </>
+            )}
+          </Section>
+          {token && <ChannelInstallationsSection token={token} savedChannels={saved.channels} />}
+        </>
       )}
 
       {section === "gitlab" && (

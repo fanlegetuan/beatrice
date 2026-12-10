@@ -449,15 +449,16 @@ export function testLdapSettings(token: string, settings: LdapSettingsPatch) {
   return rpc<{ ok: boolean; user_count: number }>(token, "admin_ldap_settings_test", settings);
 }
 
-/** 聊天工具渠道（数字员工接钉钉、泛微）按平台的开关；打开前要先有对外访问地址 */
+/** 聊天工具渠道（数字员工接钉钉、泛微、飞书）按平台的开关；打开前要先有对外访问地址 */
 export type ChannelSettings = {
   dingtalk: boolean;
   weaver: boolean;
+  feishu: boolean;
   public_base_url_configured: boolean;
   weaver_bridge_token_configured: boolean;
   weaver_bridge_token_fingerprint: string | null;
 };
-export type ChannelSwitches = Pick<ChannelSettings, "dingtalk" | "weaver">;
+export type ChannelSwitches = Pick<ChannelSettings, "dingtalk" | "weaver" | "feishu">;
 /** 保存时还可以顺带换泛微桥接令牌 */
 export type ChannelSettingsPatch = ChannelSwitches & { weaver_bridge_token?: string };
 
@@ -467,6 +468,50 @@ export function getChannelSettings(token: string) {
 
 export function setChannelSettings(token: string, switches: ChannelSettingsPatch) {
   return rpc<ChannelSettings>(token, "admin_channel_settings_set", switches);
+}
+
+export type AdminChannelInstallation = {
+  id: string;
+  space_id: string;
+  space_name: string;
+  employee_id: string;
+  employee_name: string;
+  channel_type: string;
+  app_id: string;
+  config: Record<string, string>;
+  bot_name: string;
+  bound_user_count: number;
+  created_at: string;
+  connection: { state: "connected" | "connecting" | "error" | "disconnected"; error: string };
+};
+
+export type AdminChannelEmployee = {
+  id: string;
+  name: string;
+  space_id: string;
+  space_name: string;
+  owner_id: string;
+};
+
+export type AdminChannelInstallationsResponse = {
+  enabled_types: string[];
+  installations: AdminChannelInstallation[];
+  employees: AdminChannelEmployee[];
+};
+
+export function listAdminChannelInstallations(token: string) {
+  return rpc<AdminChannelInstallationsResponse>(token, "admin_channel_installation_list");
+}
+
+export function connectAdminChannelInstallation(
+  token: string,
+  params: { employee_id: string; channel_type: string; config: Record<string, string> }
+) {
+  return rpc<AdminChannelInstallation>(token, "admin_channel_installation_connect", params);
+}
+
+export function disconnectAdminChannelInstallation(token: string, installationId: string) {
+  return rpc<{ disconnected: string }>(token, "admin_channel_installation_disconnect", { installation_id: installationId });
 }
 
 export type LdapUserBrief = { id: string; username: string; display_name?: string | null; ldap_username?: string | null; lifecycle?: string };

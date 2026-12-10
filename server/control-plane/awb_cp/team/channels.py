@@ -28,6 +28,7 @@ from awb_cp.service import (
 )
 from awb_cp.team import channel_dingtalk
 from awb_cp.team import channel_engine as ce
+from awb_cp.team import channel_feishu
 from awb_cp.team import channel_weaver
 from awb_cp.team import models as tm
 from awb_cp.team.core import (
@@ -98,34 +99,43 @@ def _publish_changed(session: Session, inst: tm.TeamChannelInstallation, actor_i
             space_id=inst.space_id, actor_type=ACTOR_MEMBER, actor_id=actor_id)
 
 
-def connect(session: Session, ctx: TeamContext, employee: tm.TeamEmployee, user_id: str,
-            channel_type: str, values: Any) -> tm.TeamChannelInstallation:
+def _normalize_values(channel_type: str, values: Any) -> dict[str, Any]:
+    if not isinstance(values, dict):
+        raise TeamError("config must be an object", "team_invalid")
+    normalized = dict(values)
+    if channel_type == "feishu" and not normalized.get("app_key") and normalized.get("app_id"):
+        normalized["app_key"] = normalized["app_id"]
+    return normalized
+
+
+def _create_installation(session: Session, ctx: TeamContext, employee: tm.TeamEmployee, installer_id: str,
+                         channel_type: str, values: Any) -> tm.TeamChannelInstallation:
     spec = ce.SPECS.get(channel_type)
     if spec is None:
         raise TeamError(f"unsupported channel type {channel_type!r}", "team_channel_type_invalid")
     if channel_type not in ce.active_types(ctx):
         raise TeamError(f"{channel_type} is not enabled by the administrator", "team_channel_type_disabled")
-    if not can_manage_employee(session, employee, user_id):
-        raise TeamForbidden("only the employee owner or a team space owner / admin can connect it",
-                            "team_channel_manage_forbidden")
     if employee.archived_at:
         raise TeamConflict("this digital employee is archived", "team_employee_archived")
-    if not isinstance(values, dict):
-        raise TeamError("config must be an object", "team_invalid")
+    normalized = _normalize_values(channel_type, values)
     public, secrets = {}, {}
     for f in spec.fields:
-        value = str(values.get(f.key) or "").strip()
+        value = str(normalized.get(f.key) or "").strip()
         if len(value) < f.min_len:
             raise TeamError(f"{f.key} is required (at least {f.min_len} characters)", "team_channel_field_invalid",
                             data={"field": f.key})
         (secrets if f.secret else public)[f.key] = check_len(value, f.key, 1024, "team_channel_field_invalid")
+    if channel_type == "feishu":
+        region = str(normalized.get("region") or "").strip().lower()
+        if region in ("feishu", "lark"):
+            public["region"] = region
     validate = ce.VALIDATORS.get(channel_type)
     if validate is not None:
         try:
             validate({**public, **secrets})
         except ValueError as error:
             raise TeamError(str(error), "team_channel_credentials_invalid") from error
-    route = str(values[spec.route_field]).strip()
+    route = str(normalized[spec.route_field]).strip()
     app_id = spec.route(route)
     active = select(tm.TeamChannelInstallation).where(tm.TeamChannelInstallation.status == "active",
                                                       tm.TeamChannelInstallation.channel_type == channel_type)
@@ -144,12 +154,102 @@ def connect(session: Session, ctx: TeamContext, employee: tm.TeamEmployee, user_
     now = iso()
     inst = tm.TeamChannelInstallation(
         id=new_id("tchi"), space_id=employee.space_id, employee_id=employee.user_id, channel_type=channel_type,
-        app_id=app_id, config_json=public, secrets_json=secrets, bot_name="", installer_id=user_id,
+        app_id=app_id, config_json=public, secrets_json=secrets, bot_name="", installer_id=installer_id,
         status="active", created_at=now, updated_at=now)
     session.add(inst)
     session.flush()
-    _publish_changed(session, inst, user_id)
+    _publish_changed(session, inst, installer_id)
     return inst
+
+
+def connect(session: Session, ctx: TeamContext, employee: tm.TeamEmployee, user_id: str,
+            channel_type: str, values: Any) -> tm.TeamChannelInstallation:
+    if channel_type not in ce.SPECS:
+        raise TeamError(f"unsupported channel type {channel_type!r}", "team_channel_type_invalid")
+    if channel_type not in ce.active_types(ctx):
+        raise TeamError(f"{channel_type} is not enabled by the administrator", "team_channel_type_disabled")
+    if not can_manage_employee(session, employee, user_id):
+        raise TeamForbidden("only the employee owner or a team space owner / admin can connect it",
+                            "team_channel_manage_forbidden")
+    return _create_installation(session, ctx, employee, user_id, channel_type, values)
+
+
+def _admin_installation_view(session: Session, inst: tm.TeamChannelInstallation, ctx: TeamContext) -> dict[str, Any]:
+    supervisor = ctx.services.get("channel_supervisor")
+    employee = session.get(tm.TeamEmployee, inst.employee_id)
+    space = session.get(tm.TeamSpace, inst.space_id)
+    bound_count = len(list(session.scalars(select(tm.TeamChannelUserBinding.external_user_id).where(
+        tm.TeamChannelUserBinding.installation_id == inst.id))))
+    conn = supervisor.state(inst) if supervisor is not None else {"state": "connecting", "error": ""}
+    return {
+        "id": inst.id,
+        "space_id": inst.space_id,
+        "space_name": space.name if space is not None else "",
+        "employee_id": inst.employee_id,
+        "employee_name": employee.name if employee is not None else "",
+        "channel_type": inst.channel_type,
+        "app_id": inst.app_id,
+        "config": dict(inst.config_json or {}),
+        "bot_name": inst.bot_name,
+        "bound_user_count": bound_count,
+        "created_at": inst.created_at,
+        "connection": conn,
+    }
+
+
+def admin_list_installations(ctx: TeamContext) -> dict[str, Any]:
+    """管理端机器人连接列表 + 可接机器人的活跃数字员工。"""
+    enabled = ctx.service.channel_enabled_types()
+    with ctx.session() as session:
+        rows = list(session.scalars(select(tm.TeamChannelInstallation).where(
+            tm.TeamChannelInstallation.status == "active",
+            tm.TeamChannelInstallation.channel_type.in_(list(CHANNEL_PLATFORMS)),
+        ).order_by(tm.TeamChannelInstallation.created_at)))
+        spaces = {s.id: s.name for s in session.scalars(select(tm.TeamSpace))}
+        employees = [
+            {
+                "id": emp.user_id,
+                "name": emp.name,
+                "space_id": emp.space_id,
+                "space_name": spaces.get(emp.space_id, ""),
+                "owner_id": emp.owner_id,
+            }
+            for emp in session.scalars(select(tm.TeamEmployee).where(
+                tm.TeamEmployee.deleted_at.is_(None),
+                tm.TeamEmployee.archived_at.is_(None),
+            ).order_by(tm.TeamEmployee.name))
+        ]
+        return {
+            "enabled_types": [t for t in CHANNEL_PLATFORMS if t in enabled],
+            "installations": [_admin_installation_view(session, row, ctx) for row in rows],
+            "employees": employees,
+        }
+
+
+def admin_connect_installation(ctx: TeamContext, employee_id: str, channel_type: str, config: Any) -> dict[str, Any]:
+    with ctx.session() as session:
+        employee = session.get(tm.TeamEmployee, employee_id)
+        if employee is None or employee.deleted_at:
+            raise TeamNotFound("digital employee not found", "team_employee_not_found")
+        installer_id = employee.owner_id or ""
+        if not installer_id or member_role(session, employee.space_id, installer_id) is None:
+            owner_row = session.scalar(select(tm.TeamMember.user_id).where(
+                tm.TeamMember.space_id == employee.space_id,
+                tm.TeamMember.role.in_(("owner", "admin")),
+            ))
+            installer_id = owner_row or installer_id or "admin"
+        inst = _create_installation(session, ctx, employee, installer_id, channel_type, config)
+        return _admin_installation_view(session, inst, ctx)
+
+
+def admin_disconnect_installation(ctx: TeamContext, installation_id: str) -> dict[str, Any]:
+    with ctx.session() as session:
+        inst = session.get(tm.TeamChannelInstallation, installation_id)
+        if inst is None or inst.status != "active":
+            raise TeamNotFound("channel connection not found", "team_channel_not_found")
+        inst.status, inst.revoked_at, inst.updated_at = "revoked", iso(), iso()
+        _publish_changed(session, inst, "admin")
+        return {"disconnected": installation_id}
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +399,7 @@ def _register_tools(ctx: TeamContext, supervisor: ce.Supervisor) -> None:
 
     @tool("employee_channel_list", "Chat-app connections of a digital employee (people talk to it from that chat "
           "app), plus the channel types the administrator has turned on and the config fields each one needs. "
-          "In DingTalk and Weaver, connected members can send /help to the bot to see its commands.",
+          "In DingTalk, Weaver, and Feishu, connected members can send /help to the bot to see its commands.",
           {"employee_id": _EMPLOYEE_REF}, ("employee_id",))
     def employee_channel_list(session: Session, _ctx: TeamContext, ident: Any, args: dict[str, Any]) -> Any:
         emp = _employee(session, ident, args["employee_id"])
@@ -364,6 +464,7 @@ def register(router: APIRouter, ctx: TeamContext) -> None:
     engine = ce.Router(ctx, supervisor)
     supervisor.handler = engine.handle
     ctx.services["channels"] = engine
+    ctx.services["channel_supervisor"] = supervisor
     ctx.bus.on("run.status_changed", engine.on_run_status_changed)
     ctx.bus.on("issue.deleted", lambda session, issue, **_: session.execute(delete(tm.TeamChannelIssueOrigin).where(
         tm.TeamChannelIssueOrigin.issue_id == issue.id)))

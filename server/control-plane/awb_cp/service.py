@@ -174,7 +174,7 @@ def operator_identifier(params: dict[str, Any]) -> str:
 
 
 #: 管理端能开关的聊天平台（ADR-0043）和开关存在 platform_settings 里的键
-CHANNEL_PLATFORMS = ("dingtalk", "weaver")
+CHANNEL_PLATFORMS = ("dingtalk", "weaver", "feishu")
 CHANNEL_SETTINGS_KEY = "team.channels"
 #: 泛微 E10 桥接插件长轮询用的令牌（平台只有一个插件；照 GitLab 令牌的口径存库、不回原文）
 CHANNEL_WEAVER_BRIDGE_KEY = "team.channels.weaver_bridge"
@@ -563,7 +563,7 @@ class ControlPlaneService:
         return str(self.runtime_settings()["settings"].get("public_base_url") or "").rstrip("/")
 
     def set_channel_settings(self, params: dict[str, Any]) -> dict[str, Any]:
-        """``{dingtalk: bool, weaver: bool, weaver_bridge_token?: str}``，没给的沿用原来的；令牌给空串 = 清除。
+        """``{dingtalk: bool, weaver: bool, feishu: bool, weaver_bridge_token?: str}``，没给的沿用原来的；令牌给空串 = 清除。
 
         成员关联账号的链接用对外访问地址，没填不能打开任何平台；泛微还要先有桥接令牌（E10 里的桥接插件拿它来取活）。
         """

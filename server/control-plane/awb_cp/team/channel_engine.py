@@ -124,6 +124,7 @@ SPECS: dict[str, ChannelSpec] = {
     # 泛微 E10 照 multica fork：机器人按 Token 指纹去重；回调只带请求头 secret，按它逐个比对认出是哪个机器人，所以它也要唯一
     "weaver": ChannelSpec(fields=(FieldSpec("robot_token", True), FieldSpec("callback_secret", True, 8)),
                           route_field="robot_token", route=_token_fingerprint, unique=("callback_secret",)),
+    "feishu": ChannelSpec(fields=(FieldSpec("app_key", False), FieldSpec("app_secret", True)), route_field="app_key"),
     "test": ChannelSpec(fields=(FieldSpec("secret", True, 8),), route_field="secret", route=_hashed),
 }
 
@@ -503,7 +504,7 @@ ISSUE_NOT_MEMBER_TEXT = "你不是这个 Beatrice 团队空间的成员，不能
 ISSUE_DISPATCH_FAILED_TEXT = "⚠️ 内部出错，没能创建这个任务，请再试一次。"
 NO_PUBLIC_URL_TEXT = "Beatrice 管理员还没填对外访问地址，暂时没法关联账号，请联系管理员。"
 #: 绑定提示里怎么称呼成员的平台账号
-PLATFORM_NAMES = {"dingtalk": "钉钉", "weaver": "泛微", "test": "聊天工具"}
+PLATFORM_NAMES = {"dingtalk": "钉钉", "weaver": "泛微", "feishu": "飞书", "test": "聊天工具"}
 
 
 def issue_label(space_id: str, issue_id: str, ident: str) -> str:

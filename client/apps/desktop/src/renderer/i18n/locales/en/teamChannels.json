@@ -1,7 +1,8 @@
 {
   "platform": {
     "dingtalk": "DingTalk",
-    "weaver": "Weaver E10"
+    "weaver": "Weaver E10",
+    "feishu": "Feishu / Lark"
   },
   "state": {
     "connected": "Connected",
@@ -17,7 +18,8 @@
   },
   "connectHint": {
     "dingtalk": "Create an internal app with a Stream-mode robot on the DingTalk Open Platform, then paste its credentials.",
-    "weaver": "Create an organization robot under Robot settings in E10 admin, then paste its token and custom callback secret."
+    "weaver": "Create an organization robot under Robot settings in E10 admin, then paste its token and custom callback secret.",
+    "feishu": "Create an enterprise custom app with Bot capability on Feishu/Lark Open Platform and paste its App ID and App Secret."
   },
   "callbackUrl": "Enter this address as the E10 robot's custom callback URL:",
   "connectTitle": "Connect {{platform}}",

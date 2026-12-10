@@ -986,7 +986,7 @@ def _wakeup_prompt(f: _Facts) -> str:
 
 
 #: 提示词里怎么称呼聊天工具（Multica execenv.ChannelDisplayName）
-CHANNEL_DISPLAY_NAMES = {"dingtalk": "DingTalk", "weaver": "Weaver E10", "test": "Test Channel"}
+CHANNEL_DISPLAY_NAMES = {"dingtalk": "DingTalk", "weaver": "Weaver E10", "feishu": "Feishu", "test": "Test Channel"}
 
 
 def chat_channel(session: Session, chat_id: str | None) -> tuple[str, str] | None:

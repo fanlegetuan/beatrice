@@ -1,0 +1,601 @@
+"""飞书 / Lark 渠道适配器（ADR-0043）：protobuf 帧编解码、分片重组、Token 刷新、WS 长连接与完整入出站链路。"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from awb_cp.team import channel_dingtalk as dt
+from awb_cp.team import channel_engine as ce
+from awb_cp.team import channel_feishu as fs
+from awb_cp.team import channels as ch
+from awb_cp.team import models as tm
+from test_team_channels import _env, api, finish, setup  # noqa: F401 - _env 是 autouse fixture
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+PDF = b"%PDF-1.4\nhello"
+
+
+class FakeFeishu:
+    """拦截全部飞书 HTTP OpenAPI 调用，记录发送内容、表情与上传结果。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, Any] | bytes | None]] = []
+        self.bot_open_id = "ou_bot_1"
+        self.bot_union_id = "on_bot_1"
+        self.bot_name = "小飞"
+        self.token_ok = True
+        self.token_expire_once = False
+        self.parent_messages: dict[str, list[dict[str, Any]]] = {}
+        self.reply_error_code = 0
+        self.image_upload_error: tuple[int, int, str] | None = None
+        self.users = {"ou_alice": "Alice 飞书", "ou_bob": "Bob"}
+        self.chats = {"oc_g1": "研发测试群"}
+        self.reactions: dict[str, list[dict[str, Any]]] = {}
+        self._msg_seq = 0
+        self._token_seq = 0
+
+    def __call__(
+        self,
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        _timeout: float,
+    ) -> tuple[int, dict[str, str], bytes]:
+        path = url.removeprefix(fs.DEFAULT_API_BASE).removeprefix(fs.LARK_API_BASE)
+        if isinstance(body, bytes) and headers.get("Content-Type", "").startswith("application/json"):
+            parsed_body: Any = json.loads(body.decode("utf-8"))
+        else:
+            parsed_body = body
+        self.calls.append((method, path, parsed_body))
+
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            if not self.token_ok:
+                return 400, {"content-type": "application/json"}, json.dumps(
+                    {"code": 10003, "msg": "invalid app_secret"}
+                ).encode()
+            self._token_seq += 1
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "tenant_access_token": f"t-fs-{self._token_seq}", "expire": 7200}
+            ).encode()
+
+        if self.token_expire_once:
+            self.token_expire_once = False
+            return 400, {"content-type": "application/json"}, json.dumps(
+                {"code": 99991663, "msg": "tenant_access_token invalid"}
+            ).encode()
+
+        if path == "/open-apis/bot/v3/info":
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "bot": {"open_id": self.bot_open_id, "app_name": self.bot_name}}
+            ).encode()
+
+        if path.startswith("/open-apis/contact/v3/users/batch"):
+            items = [{"open_id": k, "name": v} for k, v in self.users.items()]
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"items": items}}
+            ).encode()
+
+        if path.startswith("/open-apis/contact/v3/users/"):
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"user": {"union_id": self.bot_union_id}}}
+            ).encode()
+
+        if path.startswith("/open-apis/im/v1/chats/"):
+            cid = path.rsplit("/", 1)[-1]
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"name": self.chats.get(cid, "")}}
+            ).encode()
+
+        if "/resources/" in path:
+            if "img_bad" in path:
+                return 200, {"content-type": "application/json"}, json.dumps(
+                    {"code": 234001, "msg": "resource missing"}
+                ).encode()
+            if "file_" in path:
+                return 200, {
+                    "content-type": "application/pdf",
+                    "content-disposition": 'attachment; filename="spec.pdf"',
+                }, PDF
+            return 200, {"content-type": "image/png"}, PNG
+
+        if path == "/open-apis/im/v1/images" and method == "POST":
+            if self.image_upload_error is not None:
+                st, code, msg = self.image_upload_error
+                return st, {"content-type": "application/json"}, json.dumps({"code": code, "msg": msg}).encode()
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"image_key": "img_up_1"}}
+            ).encode()
+
+        if path == "/open-apis/im/v1/files" and method == "POST":
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"file_key": "file_up_1"}}
+            ).encode()
+
+        if path.startswith("/open-apis/im/v1/messages/") and "/reactions" in path:
+            parts = path.split("/")
+            mid = parts[5]
+            if method == "POST":
+                rid = f"react-{len(self.reactions.get(mid, [])) + 1}"
+                self.reactions.setdefault(mid, []).append(
+                    {"reaction_id": rid, "operator": {"operator_type": "app", "operator_id": "cli_1"},
+                     "reaction_type": {"emoji_type": "Typing"}}
+                )
+                return 200, {"content-type": "application/json"}, json.dumps(
+                    {"code": 0, "data": {"reaction_id": rid}}
+                ).encode()
+            if method == "DELETE":
+                rid = parts[-1]
+                self.reactions[mid] = [r for r in self.reactions.get(mid, []) if r["reaction_id"] != rid]
+                return 200, {"content-type": "application/json"}, json.dumps({"code": 0}).encode()
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"items": self.reactions.get(mid, []), "has_more": False}}
+            ).encode()
+
+        if path.startswith("/open-apis/im/v1/messages/") and method == "GET":
+            mid = path.split("/")[5].split("?", 1)[0]
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"items": self.parent_messages.get(mid, [])}}
+            ).encode()
+
+        if path.startswith("/open-apis/im/v1/messages/") and path.endswith("/reply") and method == "POST":
+            if self.reply_error_code:
+                code = self.reply_error_code
+                self.reply_error_code = 0
+                return 400, {"content-type": "application/json"}, json.dumps({"code": code, "msg": "recalled"}).encode()
+            self._msg_seq += 1
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"message_id": f"om_out_{self._msg_seq}"}}
+            ).encode()
+
+        if path.startswith("/open-apis/im/v1/messages") and method == "POST":
+            self._msg_seq += 1
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"code": 0, "data": {"message_id": f"om_out_{self._msg_seq}"}}
+            ).encode()
+
+        return 404, {"content-type": "application/json"}, b"{}"
+
+    def sent(self) -> list[dict[str, Any]]:
+        out = []
+        for method, path, body in self.calls:
+            if method == "POST" and path.startswith("/open-apis/im/v1/messages") and "/reactions" not in path:
+                assert isinstance(body, dict)
+                out.append({"path": path, **body})
+        return out
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeFeishu:
+    f = FakeFeishu()
+    monkeypatch.setattr(fs, "http_request", f)
+    fs._tokens.clear()
+    fs._SLOTS.clear()
+    return f
+
+
+def _setup_feishu(fake: FakeFeishu) -> tuple[Any, fs.FeishuChannel]:
+    x = setup()
+    x.h.service.set_channel_settings({"feishu": True})
+    x.feishu = api(
+        x,
+        "POST",
+        f"/v1/employees/{x.emp}/channels",
+        x.alice,
+        {"channel_type": "feishu", "config": {"app_key": "cli_1", "app_secret": "sec_1"}},
+    )["id"]
+    engine = x.h.ctx.services["channels"]
+    with x.h.ctx.session() as s:
+        info = engine.supervisor.info(s.get(tm.TeamChannelInstallation, x.feishu))
+    channel = fs.FeishuChannel(info, engine.handle)
+    channel.bot_open_id = fake.bot_open_id
+    channel.bot_union_id = fake.bot_union_id
+    channel.bot_name = fake.bot_name
+    return x, channel
+
+
+def _event_payload(
+    *,
+    mid: str = "om_in_1",
+    chat_id: str = "oc_p1",
+    chat_type: str = "p2p",
+    sender_open_id: str = "ou_alice",
+    sender_type: str = "user",
+    msg_type: str = "text",
+    content: Any = None,
+    mentions: list[dict[str, Any]] | None = None,
+    parent_id: str = "",
+    thread_id: str = "",
+) -> bytes:
+    if content is None:
+        content = json.dumps({"text": "你好"})
+    elif not isinstance(content, str):
+        content = json.dumps(content)
+    return json.dumps(
+        {
+            "schema": "2.0",
+            "header": {"event_type": "im.message.receive_v1", "event_id": f"evt_{mid}", "app_id": "cli_1"},
+            "event": {
+                "sender": {"sender_id": {"open_id": sender_open_id}, "sender_type": sender_type},
+                "message": {
+                    "message_id": mid,
+                    "chat_id": chat_id,
+                    "chat_type": chat_type,
+                    "message_type": msg_type,
+                    "content": content,
+                    "mentions": mentions or [],
+                    "parent_id": parent_id,
+                    "thread_id": thread_id,
+                    "create_time": "1700000000000",
+                },
+            },
+        }
+    ).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Protobuf Frame & 分片重组测试（Multica ws_frame_test / ws_chunk_assembler_test）
+# ---------------------------------------------------------------------------
+
+
+def test_frame_marshal_unconditional_wire_fields_and_roundtrip() -> None:
+    empty = fs.Frame()
+    wire = fs.marshal_frame(empty)
+    # 必须无条件编码字段 1,2,3,4(varint 0) 与 6,7,9(空 bytes)；字段 8(payload=None) 不写出
+    assert wire == b"\x08\x00\x10\x00\x18\x00 \x002\x00:\x00J\x00"
+    decoded = fs.unmarshal_frame(wire)
+    assert decoded == empty
+
+    # 非 None 空 payload 必须写出 tag 0x42 + 0x00
+    with_empty_payload = fs.Frame(payload=b"")
+    wire_empty_p = fs.marshal_frame(with_empty_payload)
+    assert b"B\x00" in wire_empty_p
+    assert fs.unmarshal_frame(wire_empty_p).payload == b""
+
+    # 含负数 service、headers 与 payload 的完整往返
+    full = fs.Frame(
+        seq_id=42,
+        log_id=999,
+        service=-1,
+        method=fs.METHOD_DATA,
+        headers=[fs.FrameHeader("type", "event"), fs.FrameHeader("message_id", "om_1")],
+        payload_encoding="utf-8",
+        payload_type="json",
+        payload=b'{"ok":true}',
+        log_id_new="log-abc",
+    )
+    roundtrip = fs.unmarshal_frame(fs.marshal_frame(full))
+    assert roundtrip == full
+
+    ack = fs.new_ack_frame(full, ok=True)
+    assert ack.header_value("message_id") == "om_1"
+    assert json.loads(ack.payload) == {"code": 200, "headers": None, "data": None}
+    nack = fs.new_ack_frame(full, ok=False)
+    assert json.loads(nack.payload)["code"] == 500
+
+
+def test_chunk_assembler_out_of_order_and_ttl() -> None:
+    now = [100.0]
+    asm = fs.ChunkAssembler(ttl_sec=5.0, now=lambda: now[0])
+    assert asm.admit("m1", 3, 2, b"C") == (None, False)
+    assert asm.admit("m1", 3, 0, b"A") == (None, False)
+    assert asm.admit("m1", 3, 0, b"A") == (None, False)  # 重复分片幂等覆盖
+    assert asm.admit("m1", 4, 1, b"X") == (None, False)  # sum 不一致被拒
+    assert asm.admit("m1", 3, 1, b"B") == (b"ABC", True)
+    assert asm.pending_count() == 0
+
+    # 超时条目懒回收
+    assert asm.admit("stale", 2, 0, b"1") == (None, False)
+    now[0] += 6.0
+    assert asm.admit("fresh", 1, 0, b"ok") == (b"ok", True)
+    assert asm.pending_count() == 0
+
+
+# ---------------------------------------------------------------------------
+# 开放平台 HTTP / Token 刷新与 Markdown 路由测试
+# ---------------------------------------------------------------------------
+
+
+def test_token_refresh_on_http_400_99991663(fake: FakeFeishu) -> None:
+    fake.token_expire_once = True
+    info = fs.get_bot_info("cli_1", "sec_1")
+    assert info.open_id == "ou_bot_1" and info.union_id == "on_bot_1"
+    token_calls = [c for c in fake.calls if c[1] == "/open-apis/auth/v3/tenant_access_token/internal"]
+    assert len(token_calls) == 2
+
+
+def test_markdown_detect_and_image_degradation() -> None:
+    assert not fs.contains_markdown("你好，今天天气不错！")
+    assert fs.contains_markdown("**加粗** 结论")
+    assert fs.contains_markdown("```python\nprint(1)\n```")
+    assert fs.contains_markdown("行内 `code` 片段")
+
+    degraded = fs.markdown_image_links(
+        "图 ![示例](https://example.com/a.png) 和 ![uploaded](img_v2_abc) 与 `![代码里](https://a.png)`"
+    )
+    assert "[示例](https://example.com/a.png)" in degraded and "![示例]" not in degraded
+    assert "![uploaded](img_v2_abc)" in degraded
+    assert "`![代码里](https://a.png)`" in degraded
+
+
+def test_group_at_disambiguation_prefers_union_id() -> None:
+    # 多机器人同群场景：mentions 中有另一个机器人的 open_id 恰好与当前机器人的 open_id 碰撞，但 union_id 不同
+    mentions = [
+        {"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_other_bot"}, "name": "别的机器人"},
+        {"key": "@_user_2", "id": {"open_id": "ou_alias_x", "union_id": "on_bot_1"}, "name": "小飞"},
+    ]
+    assert fs.contains_mention(mentions, "ou_bot_1", "on_bot_1")
+    assert not fs.contains_mention(mentions[:1], "ou_bot_1", "on_bot_1")
+    cleaned = fs.resolve_mentions("@_user_2 帮我看一下 @_user_1 的输出", mentions, "ou_bot_1", "on_bot_1")
+    assert cleaned == "帮我看一下 @别的机器人 的输出"
+
+
+# ---------------------------------------------------------------------------
+# 凭证校验、端到端通道流程、媒体收发、Typing 回执与管理端 RPC
+# ---------------------------------------------------------------------------
+
+
+def test_connect_validates_feishu_credentials(fake: FakeFeishu) -> None:
+    x = setup()
+    x.h.service.set_channel_settings({"feishu": True})
+    fake.token_ok = False
+    r = api(
+        x,
+        "POST",
+        f"/v1/employees/{x.emp}/channels",
+        x.alice,
+        {"channel_type": "feishu", "config": {"app_key": "cli_1", "app_secret": "bad"}},
+        status=400,
+    )
+    assert r["code"] == "team_channel_credentials_invalid"
+    fake.token_ok = True
+    inst = api(
+        x,
+        "POST",
+        f"/v1/employees/{x.emp}/channels",
+        x.alice,
+        {"channel_type": "feishu", "config": {"app_id": "cli_1", "app_secret": "sec_1"}},
+    )
+    assert inst["channel_type"] == "feishu" and inst["config"] == {"app_key": "cli_1"}
+
+
+def test_feishu_e2e_bind_group_reply_typing_quote_and_files(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+
+    # 1. 未绑定用户在群里 @ 机器人：不污染群会话，直接按 open_id 私发交互式绑定卡片
+    ev_bind = _event_payload(
+        mid="om_bind",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 hello"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    dec_bind = fs.decode_event(ev_bind, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec_bind is not None and dec_bind.msg.addressed_to_bot
+    channel.run_inbound({"decoded": dec_bind})
+
+    bind_msg = fake.sent()[-1]
+    assert "receive_id_type=open_id" in bind_msg["path"] and bind_msg["receive_id"] == "ou_alice"
+    assert bind_msg["msg_type"] == "interactive"
+    tok = re.search(r"token=([\w-]+)", bind_msg["content"]).group(1)
+    assert x.h.client.post("/team/channel-bind", json={"token": tok, "username": "alice", "password": "pw-alice"}).status_code == 200
+
+    # 2. 群里带引用回复 + post 富文本图片，测试懒下载、Typing 表情、话题线程回复与附件回传
+    fake.parent_messages["om_parent"] = [
+        {
+            "message_id": "om_parent",
+            "msg_type": "interactive",
+            "sender": {"id": "ou_bob", "sender_type": "user"},
+            "body": {"content": json.dumps({"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "上文 **要点**"}]}})},
+        }
+    ]
+    post_content = {
+        "title": "问题反馈",
+        "content": [[{"tag": "at", "user_id": "@_user_1"}, {"tag": "text", "text": " 请看图"}, {"tag": "img", "image_key": "img_in_1"}]],
+    }
+    ev_group = _event_payload(
+        mid="om_g1",
+        chat_id="oc_g1",
+        chat_type="group",
+        msg_type="post",
+        content=post_content,
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        parent_id="om_parent",
+        thread_id="omt_1",
+    )
+    dec_g = fs.decode_event(ev_group, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec_g is not None
+    channel.run_inbound({"decoded": dec_g})
+
+    # Typing reaction 已贴到用户消息上
+    assert any(r["reaction_type"]["emoji_type"] == "Typing" for r in fake.reactions.get("om_g1", []))
+    with x.h.ctx.session() as s:
+        inst = s.get(tm.TeamChannelInstallation, x.feishu)
+        group = s.get(tm.TeamChannelGroupPresence, (x.feishu, "oc_g1"))
+        assert inst.bot_name == "小飞" and group.title == "研发测试群" and group.mention_count == 1
+        user_msg = s.scalars(select(tm.TeamChatMessage).where(tm.TeamChatMessage.role == "user")
+                             .order_by(tm.TeamChatMessage.created_at.desc())).first()
+        assert "上文 **要点**" in user_msg.content and "问题反馈" in user_msg.content
+        run = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == user_msg.chat_id))
+
+    # 模拟回复带出附件：先文字后文件
+    from awb_cp.team.blobs import save_blob
+    from awb_cp.team.core import iso
+
+    with x.h.ctx.session() as s:
+        blob = save_blob(s, x.h.ctx, space_id="tsp", filename="report.pdf", content_type="application/pdf", data=PDF,
+                         created_by_type="employee", created_by_id=x.emp)
+        assistant_msg = tm.TeamChatMessage(id="tcm_a1", chat_id=run.chat_id, role="assistant",
+                                           content="看结果", run_id=run.id, created_at=iso())
+        s.add(assistant_msg)
+        s.flush()
+        s.add(tm.TeamAttachment(id="ta_1", space_id="tsp", blob_id=blob.id, chat_message_id=assistant_msg.id,
+                                run_id=run.id, uploader_type="employee", uploader_id=x.emp,
+                                filename="report.pdf", content_type="application/pdf", size_bytes=len(PDF), created_at=iso()))
+
+    finish(x, run.id, "**处理完成**\n- 已修复")
+    sent = fake.sent()
+    reply_card, sent_file = sent[-2], sent[-1]
+    assert "/open-apis/im/v1/messages/om_g1/reply" in reply_card["path"]
+    assert reply_card["reply_in_thread"] is True and reply_card["msg_type"] == "interactive"
+    assert "<at id=ou_alice></at>" in reply_card["content"]
+    assert sent_file["msg_type"] == "file" and "file_up_1" in sent_file["content"]
+    # Typing reaction 已被撤回
+    assert fake.reactions.get("om_g1") == []
+
+    # 3. 验证 /reply 遇到 230011（原消息已撤回）时自动降级到直接发群，且 /issue 结果能回传
+    ev_issue = _event_payload(
+        mid="om_issue",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 /issue 修登录页\n详情见附件"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    fake.reply_error_code = 230011
+    channel.run_inbound({"decoded": fs.decode_event(ev_issue, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    issue_ack = fake.sent()[-1]
+    assert "receive_id_type=chat_id" in issue_ack["path"] and "✅ 已创建任务" in issue_ack["content"]
+
+
+def test_ws_frame_dispatch_ping_pong_and_ack(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    sent_frames: list[fs.Frame] = []
+    ping_interval = [120.0]
+    ping_wakeup = threading.Event()
+
+    # 收到服务端 ping 帧 -> 立即回 pong 帧
+    channel._handle_wire_frame(
+        fs.marshal_frame(fs.new_ping_frame(77)),
+        77,
+        sent_frames.append,
+        ping_interval,
+        ping_wakeup,
+    )
+    assert sent_frames[-1].method == fs.METHOD_CONTROL and sent_frames[-1].header_value("type") == "pong"
+
+    # 收到包含新 PingInterval 的 pong 帧 -> 唤醒心跳线程
+    pong_srv = fs.Frame(method=fs.METHOD_CONTROL, service=77, headers=[fs.FrameHeader("type", "pong")],
+                        payload=b'{"PingInterval":45}')
+    channel._handle_wire_frame(fs.marshal_frame(pong_srv), 77, sent_frames.append, ping_interval, ping_wakeup)
+    assert ping_interval[0] == 45.0 and ping_wakeup.is_set()
+
+    # 未 @ 机器人的普通群聊 -> 回 200 ACK，不入群历史
+    ev_plain_group = _event_payload(mid="om_idle", chat_id="oc_g1", chat_type="group", content={"text": "大家中午吃啥"})
+    data_frame = fs.Frame(method=fs.METHOD_DATA, service=77, headers=[fs.FrameHeader("type", "event"), fs.FrameHeader("message_id", "om_idle")],
+                          payload=ev_plain_group)
+    channel._handle_wire_frame(fs.marshal_frame(data_frame), 77, sent_frames.append, ping_interval, ping_wakeup)
+    time.sleep(0.1)
+    assert json.loads(sent_frames[-1].payload)["code"] == 200
+
+
+def test_admin_channel_installation_rpc_helpers(fake: FakeFeishu) -> None:
+    x = setup()
+    x.h.service.set_channel_settings({"feishu": True})
+    listed = ch.admin_list_installations(x.h.ctx)
+    assert "feishu" in listed["enabled_types"]
+    assert any(e["id"] == x.emp for e in listed["employees"])
+
+    created = ch.admin_connect_installation(
+        x.h.ctx,
+        x.emp,
+        "feishu",
+        {"app_key": "cli_admin", "app_secret": "sec_admin"},
+    )
+    assert created["channel_type"] == "feishu" and created["app_id"] == "cli_admin"
+
+    listed2 = ch.admin_list_installations(x.h.ctx)
+    assert any(i["id"] == created["id"] for i in listed2["installations"])
+
+    ch.admin_disconnect_installation(x.h.ctx, created["id"])
+    assert not any(i["id"] == created["id"] for i in ch.admin_list_installations(x.h.ctx)["installations"])
+
+
+def test_lark_region_and_extra_behaviors(fake: FakeFeishu) -> None:
+    x = setup()
+    x.h.service.set_channel_settings({"feishu": True})
+    urls: list[str] = []
+
+    def tracking_http(
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, dict[str, str], bytes]:
+        urls.append(url)
+        return fake(url, method, headers, body, timeout)
+
+    old_req = fs.http_request
+    fs.http_request = tracking_http
+    try:
+        created = ch.admin_connect_installation(
+            x.h.ctx,
+            x.emp,
+            "feishu",
+            {"app_key": "cli_lark", "app_secret": "sec_lark", "region": "lark"},
+        )
+        assert created["config"] == {"app_key": "cli_lark", "region": "lark"}
+        assert any(u.startswith("https://open.larksuite.com/") for u in urls)
+
+        engine = x.h.ctx.services["channels"]
+        with x.h.ctx.session() as s:
+            info = engine.supervisor.info(s.get(tm.TeamChannelInstallation, created["id"]))
+        channel = fs.FeishuChannel(info, engine.handle)
+        channel.bot_open_id = fake.bot_open_id
+        channel.bot_union_id = fake.bot_union_id
+
+        # 1. send_files 图片上传 4xx 时自动降级走 upload_file -> msg_type=file
+        fake.image_upload_error = (400, 234001, "unsupported image format")
+        channel.send_files(
+            ce.OutboundMessage(chat_id="oc_p1", text="", sender_id="ou_alice"),
+            [ce.FileRef("blob_1", "photo.webp", "image/webp", len(PNG))],
+            lambda _bid: PNG,
+        )
+        assert fake.sent()[-1]["msg_type"] == "file" and "file_up_1" in fake.sent()[-1]["content"]
+        fake.image_upload_error = None
+
+        # 2. on_settled 在缓存为空时回落到 list_reactions 扫出并删掉 Typing 表情
+        fake.reactions["om_sweep"] = [
+            {
+                "reaction_id": "r_old",
+                "operator": {"operator_type": "app", "operator_id": "cli_lark"},
+                "reaction_type": {"emoji_type": "Typing"},
+            }
+        ]
+        channel.on_settled(ce.OutboundMessage(chat_id="oc_p1", text="ok", reply_to="om_sweep"), True)
+        assert fake.reactions["om_sweep"] == []
+
+        # 3. merge_forward 入站消息展开子消息为 <forwarded_messages>
+        fake.parent_messages["om_fwd"] = [
+            {
+                "message_id": "om_fwd",
+                "msg_type": "merge_forward",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {"content": "{}"},
+            },
+            {
+                "message_id": "om_child_1",
+                "msg_type": "text",
+                "sender": {"id": "ou_bob", "sender_type": "user"},
+                "body": {"content": json.dumps({"text": "第一条转发消息"})},
+            },
+        ]
+        dec_fwd = fs.decode_event(
+            _event_payload(mid="om_fwd", chat_id="oc_p1", chat_type="p2p", msg_type="merge_forward", content="{}"),
+            created["id"],
+            channel.bot_open_id,
+            channel.bot_union_id,
+        )
+        assert dec_fwd is not None
+        fs.enrich_inbound(dec_fwd, "cli_lark", "sec_lark", api_base=fs.LARK_API_BASE)
+        assert "<forwarded_messages>" in dec_fwd.msg.context and "[Bob]: 第一条转发消息" in dec_fwd.msg.context
+        assert dec_fwd.msg.has_selected_context is True
+    finally:
+        fs.http_request = old_req

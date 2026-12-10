@@ -1,7 +1,8 @@
 {
   "platform": {
     "dingtalk": "釘釘",
-    "weaver": "泛微 E10"
+    "weaver": "泛微 E10",
+    "feishu": "飛書 / Lark"
   },
   "state": {
     "connected": "已連線",
@@ -17,7 +18,8 @@
   },
   "connectHint": {
     "dingtalk": "在釘釘開放平台建立企業內部應用、開啟 Stream 模式機器人，把憑證填進來。",
-    "weaver": "在 E10 後台「機器人設定」建立組織級機器人，填入它的 Token 和自訂回呼裡的密鑰。"
+    "weaver": "在 E10 後台「機器人設定」建立組織級機器人，填入它的 Token 和自訂回呼裡的密鑰。",
+    "feishu": "在飛書開放平台建立企業自建應用並開啟機器人功能，填入 App ID 和 App Secret。"
   },
   "callbackUrl": "在 E10 機器人的「自訂回調」裡填這個位址：",
   "connectTitle": "連線{{platform}}",

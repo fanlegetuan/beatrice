@@ -42,6 +42,7 @@ from awb_common.roles import (
 from awb_cp import ldap_auth
 from awb_cp.admin_events import AdminEvents
 from awb_cp.team import admin as team_admin
+from awb_cp.team import channels as team_channels
 from awb_cp.team.core import TeamError, error_response
 
 # 控制面的应用日志入口。节点侧早就把 operator 压进 log_context，控制面这边一直是管理员
@@ -1972,6 +1973,13 @@ def create_control_plane_app(settings: Settings) -> FastAPI:
         "admin_compliance_overview": _compliance_overview,
         "admin_channel_settings_get": lambda p: service.channel_settings_view(),
         "admin_channel_settings_set": _set_channel_settings,
+        "admin_channel_installation_list": lambda p: team_channels.admin_list_installations(_tctx()),
+        "admin_channel_installation_connect": lambda p: team_channels.admin_connect_installation(
+            _tctx(), str(p.get("employee_id") or ""), str(p.get("channel_type") or ""), p.get("config")
+        ),
+        "admin_channel_installation_disconnect": lambda p: team_channels.admin_disconnect_installation(
+            _tctx(), str(p.get("installation_id") or "")
+        ),
         "admin_ldap_settings_get": lambda p: service.ldap_settings_view(),
         "admin_ldap_settings_set": lambda p: service.set_ldap_settings(p),
         "admin_ldap_settings_test": lambda p: service.test_ldap_settings(p),
