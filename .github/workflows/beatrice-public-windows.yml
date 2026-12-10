@@ -6,7 +6,7 @@ on:
         description: Version for the public Windows installer
         required: true
         type: string
-        default: "2.2.0"
+        default: "2.2.1"
 permissions:
   contents: read
 jobs:
@@ -77,18 +77,26 @@ jobs:
           if ($LASTEXITCODE) { throw 'Packaged desktop failed the address check' }
           $output = "release/$env:RELEASE_VERSION/client/win32-x64"
           $installer = "beatrice-$env:RELEASE_VERSION-Setup.exe"
+          $hotfix = "beatrice-$env:RELEASE_VERSION-hotfix.zip"
           $info = Get-Content "$output/build-info.json" -Raw | ConvertFrom-Json
           if ($info.commitSha -ne $env:EXPECTED_SHA -or $info.version -ne $env:RELEASE_VERSION) { throw 'Build metadata mismatch' }
           $actual = (Get-FileHash "$output/$installer" -Algorithm SHA256).Hash.ToLowerInvariant()
           $expected = ($info.files | Where-Object { $_.role -eq 'installer' }).sha256
           if ($actual -ne $expected) { throw 'Installer digest mismatch' }
           "$actual  $installer" | Set-Content "$output/$installer.sha256" -Encoding ascii
+          $hotfixActual = (Get-FileHash "$output/$hotfix" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hotfixExpected = ($info.files | Where-Object { $_.role -eq 'hotfix' }).sha256
+          if ($hotfixActual -ne $hotfixExpected) { throw 'Hotfix digest mismatch' }
+          "$hotfixActual  $hotfix" | Set-Content "$output/$hotfix.sha256" -Encoding ascii
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: beatrice-public-windows-${{ inputs.version }}
           if-no-files-found: error
           retention-days: 5
+          compression-level: 0
           path: |
             client/release/${{ inputs.version }}/client/win32-x64/beatrice-${{ inputs.version }}-Setup.exe
             client/release/${{ inputs.version }}/client/win32-x64/beatrice-${{ inputs.version }}-Setup.exe.sha256
+            client/release/${{ inputs.version }}/client/win32-x64/beatrice-${{ inputs.version }}-hotfix.zip
+            client/release/${{ inputs.version }}/client/win32-x64/beatrice-${{ inputs.version }}-hotfix.zip.sha256
             client/release/${{ inputs.version }}/client/win32-x64/build-info.json
