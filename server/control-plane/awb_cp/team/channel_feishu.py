@@ -1313,7 +1313,11 @@ def decode_event(
         thread_id=_str(message.get("thread_id")),
         addressed_to_bot=addressed,
         current_text=text,
-        extra={"create_time": _str(message.get("create_time")), "app_id": _str(header.get("app_id"))},
+        extra={
+            "create_time": _str(message.get("create_time")),
+            "app_id": _str(header.get("app_id")),
+            "root_id": _str(message.get("root_id")),
+        },
     )
     return DecodedEvent(
         msg=msg,
@@ -1331,11 +1335,12 @@ def enrich_inbound(
     app_secret: str,
     *,
     api_base: str = DEFAULT_API_BASE,
+    in_active_thread: bool = False,
 ) -> None:
     """补充引用消息（parent_id）、合并转发（merge_forward）、发送人名称与群名，在排队工人线程中执行。"""
     msg = decoded.msg
-    # 若只是没 @ 机器人的普通群聊，不值得浪费开放平台请求
-    if msg.chat_type == ce.GROUP and not msg.addressed_to_bot:
+    # 若只是没 @ 机器人的普通群聊且不在活跃话题内，不值得浪费开放平台请求
+    if msg.chat_type == ce.GROUP and not msg.addressed_to_bot and not in_active_thread:
         return
 
     quoted_items: list[dict[str, Any]] = []
@@ -1606,6 +1611,45 @@ def markdown_card_json(markdown: str) -> str:
     )
 
 
+def status_card_json(engine_label: str, state: str, *, detail: str = "") -> str:
+    label = (engine_label or "Beatrice").strip()
+    if state == "running":
+        title = f"⏳ {label} · 运行中…"
+        template = "blue"
+        body = detail or "正在处理请求，请稍候…"
+    elif state == "completed":
+        title = f"✅ {label} · 运行结束"
+        template = "green"
+        body = detail or "已完成回复。"
+    else:
+        title = f"❌ {label} · 运行失败"
+        template = "red"
+        body = detail or "运行未能完成，请重试。"
+    return json_codec.dump_text(
+        {
+            "schema": "2.0",
+            "config": {"update_multi": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": template,
+            },
+            "body": {"elements": [{"tag": "markdown", "content": body}]},
+        }
+    )
+
+
+def patch_message_card(
+    app_id: str,
+    app_secret: str,
+    message_id: str,
+    content: str,
+    *,
+    api_base: str = DEFAULT_API_BASE,
+) -> None:
+    path = f"/open-apis/im/v1/messages/{urllib.parse.quote(message_id, safe='')}"
+    feishu_api(app_id, app_secret, "PATCH", path, {"content": content}, api_base=api_base)
+
+
 MARKDOWN_BYTE_BUDGET = 16000
 TEXT_CHAR_BUDGET = 3800
 _FENCE_CLOSE = "\n```"
@@ -1687,20 +1731,22 @@ def _send_with_reply_fallback(
     in_thread: bool = False,
     receive_id_type: str = "chat_id",
     api_base: str = DEFAULT_API_BASE,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     """发消息；仅当原消息被撤回/不可见/群不支持话题回复（明确的 Feishu 错误码）时降级成直接发进会话。"""
     path, body = _outbound_request(
         chat_id, msg_type, content, reply_to=reply_to, in_thread=in_thread, receive_id_type=receive_id_type
     )
     try:
         resp = feishu_api(app_id, app_secret, "POST", path, body, api_base=api_base)
-        return str((resp.get("data") or {}).get("message_id") or ""), reply_to
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        return str(data.get("message_id") or ""), reply_to, str(data.get("thread_id") or "")
     except ApiError as error:
         if reply_to and error.code in THREAD_REPLY_UNSUPPORTED_CODES:
             log.warning("feishu: reply target %s unusable (code=%s), falling back to chat send", reply_to, error.code)
             fb_path, fb_body = _outbound_request(chat_id, msg_type, content, receive_id_type=receive_id_type)
             resp = feishu_api(app_id, app_secret, "POST", fb_path, fb_body, api_base=api_base)
-            return str((resp.get("data") or {}).get("message_id") or ""), ""
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+            return str(data.get("message_id") or ""), "", ""
         raise
 
 
@@ -1778,6 +1824,8 @@ class _Slot:
 
 _SLOTS: dict[str, _Slot] = {}
 _SLOTS_LOCK = threading.Lock()
+_STATUS_CARDS: dict[tuple[str, str], tuple[str, str]] = {}
+_STATUS_CARDS_LOCK = threading.Lock()
 
 
 def _slot(channel: "FeishuChannel") -> _Slot:
@@ -1816,6 +1864,7 @@ ATTACHMENT_NOTICE_TEXT = "⚠️ 这条回复里有文件没能发到飞书，�
 
 class FeishuChannel:
     issue_results = True
+    auto_group_threads = True
 
     def __init__(self, info: ce.InstallationInfo, handler: Callable[[ce.InboundMessage], ce.Result] | None) -> None:
         self.info = info
@@ -1837,7 +1886,7 @@ class FeishuChannel:
         if out.direct_user_id:
             if not out.text:
                 return ""
-            mid, _ = _send_with_reply_fallback(
+            mid, _, _ = _send_with_reply_fallback(
                 self.app_key,
                 self.app_secret,
                 out.direct_user_id,
@@ -1856,7 +1905,7 @@ class FeishuChannel:
         use_markdown = contains_markdown(out.text)
         mention_id = out.sender_id if (out.chat_type == ce.GROUP and (out.sender_name or out.result)) else ""
         reply_to = out.reply_to
-        in_thread = bool(out.thread_id)
+        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to))
         last_mid = ""
 
         chunks = _chunk_markdown(out.text) if use_markdown else ce.split_text(out.text, TEXT_CHAR_BUDGET)
@@ -1867,7 +1916,7 @@ class FeishuChannel:
                 msg_type, content = "interactive", markdown_card_json(chunk)
             else:
                 msg_type, content = "text", json_codec.dump_text({"text": chunk})
-            mid, used_reply = _send_with_reply_fallback(
+            mid, used_reply, opened_tid = _send_with_reply_fallback(
                 self.app_key,
                 self.app_secret,
                 out.chat_id,
@@ -1877,13 +1926,15 @@ class FeishuChannel:
                 in_thread=in_thread,
                 api_base=self.api_base,
             )
+            if opened_tid and not out.opened_thread_id:
+                out.opened_thread_id = opened_tid
             last_mid = mid or last_mid
             reply_to = "" if not used_reply else reply_to
         return last_mid
 
     def send_files(self, out: ce.OutboundMessage, files: list[ce.FileRef], read: Callable[[str], bytes]) -> None:
         reply_to = out.reply_to
-        in_thread = bool(out.thread_id)
+        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to))
         failed = False
         for f in files:
             try:
@@ -1897,7 +1948,7 @@ class FeishuChannel:
                     try:
                         img_key = upload_image(self.app_key, self.app_secret, f.filename, data, api_base=self.api_base)
                         content = json_codec.dump_text({"image_key": img_key})
-                        _, used_reply = _send_with_reply_fallback(
+                        _, used_reply, _ = _send_with_reply_fallback(
                             self.app_key,
                             self.app_secret,
                             out.chat_id,
@@ -1916,7 +1967,7 @@ class FeishuChannel:
                 file_key, ftype = upload_file(self.app_key, self.app_secret, f.filename, data, api_base=self.api_base)
                 msg_type = "media" if ftype == "mp4" else ("audio" if ftype == "opus" else "file")
                 content = json_codec.dump_text({"file_key": file_key})
-                _, used_reply = _send_with_reply_fallback(
+                _, used_reply, _ = _send_with_reply_fallback(
                     self.app_key,
                     self.app_secret,
                     out.chat_id,
@@ -1938,7 +1989,7 @@ class FeishuChannel:
             except Exception as error:  # noqa: BLE001
                 log.warning("feishu: attachment failure notice failed: %s", error)
 
-    # ---- 处理中状态回执（Multica typing_indicator.go） ----
+    # ---- 处理中状态回执（Multica typing_indicator.go + 话题运行状态卡片） ----
 
     def on_ingested(self, out: ce.OutboundMessage) -> None:
         if not out.reply_to:
@@ -1952,28 +2003,63 @@ class FeishuChannel:
                     self._reactions[out.reply_to] = rid
         except Exception as error:  # noqa: BLE001
             log.debug("feishu: add Typing reaction failed for %s: %s", out.reply_to, error)
+        if out.chat_type == ce.GROUP:
+            try:
+                card_mid, _, opened_tid = _send_with_reply_fallback(
+                    self.app_key,
+                    self.app_secret,
+                    out.chat_id,
+                    "interactive",
+                    status_card_json(out.engine_label, "running"),
+                    reply_to=out.reply_to,
+                    in_thread=True,
+                    api_base=self.api_base,
+                )
+                if opened_tid:
+                    out.opened_thread_id = opened_tid
+                if card_mid:
+                    with _STATUS_CARDS_LOCK:
+                        if len(_STATUS_CARDS) > 2048:
+                            _STATUS_CARDS.pop(next(iter(_STATUS_CARDS)))
+                        _STATUS_CARDS[(self.info.id, out.reply_to)] = (card_mid, out.engine_label)
+            except Exception as error:  # noqa: BLE001
+                log.debug("feishu: send running status card failed for %s: %s", out.reply_to, error)
 
     def on_settled(self, out: ce.OutboundMessage, _done: bool) -> None:
         if not out.reply_to:
             return
         with self._reaction_lock:
             rid = self._reactions.pop(out.reply_to, "")
+        with _STATUS_CARDS_LOCK:
+            card_info = _STATUS_CARDS.pop((self.info.id, out.reply_to), None)
         try:
             if rid:
                 delete_reaction(self.app_key, self.app_secret, out.reply_to, rid, api_base=self.api_base)
-                return
-            for r in list_reactions(self.app_key, self.app_secret, out.reply_to, TYPING_EMOJI, api_base=self.api_base):
-                op = r.get("operator") if isinstance(r.get("operator"), dict) else {}
-                rtype = r.get("reaction_type") if isinstance(r.get("reaction_type"), dict) else {}
-                if (
-                    str(rtype.get("emoji_type") or "").lower() == TYPING_EMOJI.lower()
-                    and op.get("operator_type") == "app"
-                    and op.get("operator_id") == self.app_key
-                    and r.get("reaction_id")
-                ):
-                    delete_reaction(self.app_key, self.app_secret, out.reply_to, str(r["reaction_id"]), api_base=self.api_base)
+            else:
+                for r in list_reactions(self.app_key, self.app_secret, out.reply_to, TYPING_EMOJI, api_base=self.api_base):
+                    op = r.get("operator") if isinstance(r.get("operator"), dict) else {}
+                    rtype = r.get("reaction_type") if isinstance(r.get("reaction_type"), dict) else {}
+                    if (
+                        str(rtype.get("emoji_type") or "").lower() == TYPING_EMOJI.lower()
+                        and op.get("operator_type") == "app"
+                        and op.get("operator_id") == self.app_key
+                        and r.get("reaction_id")
+                    ):
+                        delete_reaction(self.app_key, self.app_secret, out.reply_to, str(r["reaction_id"]), api_base=self.api_base)
         except Exception as error:  # noqa: BLE001
             log.debug("feishu: clear Typing reaction failed for %s: %s", out.reply_to, error)
+        if card_info is not None:
+            card_mid, saved_label = card_info
+            try:
+                patch_message_card(
+                    self.app_key,
+                    self.app_secret,
+                    card_mid,
+                    status_card_json(saved_label or out.engine_label, "completed" if _done else "failed"),
+                    api_base=self.api_base,
+                )
+            except Exception as error:  # noqa: BLE001
+                log.warning("feishu: update status card %s failed: %s", card_mid, error)
 
     # ---- 收 ----
 
@@ -2138,7 +2224,21 @@ class FeishuChannel:
 
     def run_inbound(self, job: dict[str, Any]) -> None:
         decoded: DecodedEvent = job["decoded"]
-        enrich_inbound(decoded, self.app_key, self.app_secret, api_base=self.api_base)
+        in_active_thread = False
+        if decoded.msg.chat_type == ce.GROUP and not decoded.msg.addressed_to_bot and (decoded.msg.thread_id or decoded.root_id):
+            owner = getattr(self.handler, "__self__", None)
+            check = getattr(owner, "is_active_thread", None)
+            if callable(check):
+                in_active_thread = bool(
+                    check(self.info.id, decoded.msg.chat_id, decoded.msg.thread_id, decoded.root_id)
+                )
+        enrich_inbound(
+            decoded,
+            self.app_key,
+            self.app_secret,
+            api_base=self.api_base,
+            in_active_thread=in_active_thread,
+        )
         msg = decoded.msg
         if self.bot_name:
             msg.extra.setdefault("bot_name", self.bot_name)

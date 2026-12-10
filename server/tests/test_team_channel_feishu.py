@@ -38,6 +38,7 @@ class FakeFeishu:
         self.users = {"ou_alice": "Alice 飞书", "ou_bob": "Bob"}
         self.chats = {"oc_g1": "研发测试群"}
         self.reactions: dict[str, list[dict[str, Any]]] = {}
+        self.patches: list[tuple[str, dict[str, Any]]] = []
         self._msg_seq = 0
         self._token_seq = 0
 
@@ -145,14 +146,24 @@ class FakeFeishu:
                 {"code": 0, "data": {"items": self.parent_messages.get(mid, [])}}
             ).encode()
 
+        if path.startswith("/open-apis/im/v1/messages/") and method == "PATCH":
+            mid = path.split("/")[5].split("?", 1)[0]
+            assert isinstance(parsed_body, dict)
+            self.patches.append((mid, parsed_body))
+            return 200, {"content-type": "application/json"}, json.dumps({"code": 0, "msg": "ok"}).encode()
+
         if path.startswith("/open-apis/im/v1/messages/") and path.endswith("/reply") and method == "POST":
             if self.reply_error_code:
                 code = self.reply_error_code
                 self.reply_error_code = 0
                 return 400, {"content-type": "application/json"}, json.dumps({"code": code, "msg": "recalled"}).encode()
             self._msg_seq += 1
+            src_mid = path.split("/")[5]
+            data: dict[str, Any] = {"message_id": f"om_out_{self._msg_seq}"}
+            if isinstance(parsed_body, dict) and parsed_body.get("reply_in_thread"):
+                data["thread_id"] = f"omt_for_{src_mid}"
             return 200, {"content-type": "application/json"}, json.dumps(
-                {"code": 0, "data": {"message_id": f"om_out_{self._msg_seq}"}}
+                {"code": 0, "data": data}
             ).encode()
 
         if path.startswith("/open-apis/im/v1/messages") and method == "POST":
@@ -178,6 +189,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeFeishu:
     monkeypatch.setattr(fs, "http_request", f)
     fs._tokens.clear()
     fs._SLOTS.clear()
+    fs._STATUS_CARDS.clear()
     return f
 
 
@@ -213,6 +225,7 @@ def _event_payload(
     mentions: list[dict[str, Any]] | None = None,
     parent_id: str = "",
     thread_id: str = "",
+    root_id: str = "",
 ) -> bytes:
     if content is None:
         content = json.dumps({"text": "你好"})
@@ -233,6 +246,7 @@ def _event_payload(
                     "mentions": mentions or [],
                     "parent_id": parent_id,
                     "thread_id": thread_id,
+                    "root_id": root_id,
                     "create_time": "1700000000000",
                 },
             },
@@ -640,3 +654,208 @@ def test_send_files_multi_attachment_preserves_reply_to_and_fallback(fake: FakeF
         if call[0] == "POST" and call[1] == "/open-apis/im/v1/messages/om_in_100/reply"
     ]
     assert len(reply_attempts) == 1
+
+
+def _bind_alice(x: Any, channel: fs.FeishuChannel, fake: FakeFeishu) -> None:
+    ev_bind = _event_payload(
+        mid="om_bind_u1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 hi"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    dec = fs.decode_event(ev_bind, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec is not None
+    channel.run_inbound({"decoded": dec})
+    tok = re.search(r"token=([\w-]+)", fake.sent()[-1]["content"]).group(1)
+    assert x.h.client.post("/team/channel-bind", json={"token": tok, "username": "alice", "password": "pw-alice"}).status_code == 200
+
+
+def test_feishu_group_thread_bare_at_followup_status_card_and_archive(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    engine = x.h.ctx.services["channels"]
+    _bind_alice(x, channel, fake)
+
+    # 1. 群里纯 @ 机器人 -> 拉起话题并发送提示语，不创建 TeamRun，绑定已晋升的 thread_id
+    ev_bare = _event_payload(
+        mid="om_root_1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    dec_bare = fs.decode_event(ev_bare, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec_bare is not None and dec_bare.msg.addressed_to_bot
+    channel.run_inbound({"decoded": dec_bare})
+
+    prompt_msg = fake.sent()[-1]
+    assert prompt_msg["path"] == "/open-apis/im/v1/messages/om_root_1/reply"
+    assert prompt_msg["reply_in_thread"] is True
+    assert "💡 小提示：直接说需求就好" in prompt_msg["content"]
+    assert "<at " not in prompt_msg["content"]
+
+    with x.h.ctx.session() as s:
+        assert s.scalar(select(tm.TeamRun)) is None
+        route = s.scalar(select(tm.TeamChannelChatBinding).where(tm.TeamChannelChatBinding.installation_id == x.feishu))
+        assert route is not None and route.thread_id == "omt_for_om_root_1"
+        thread_chat_id = route.chat_id
+
+    # 2. 在该活跃话题内免 @ 追问 -> 进同一对话，先发运行中状态卡片，完成后 PATCH 成运行结束并回正文
+    calls_before = len(fake.calls)
+    ev_fu = _event_payload(
+        mid="om_fu_1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "你的全局系统提示词写在哪里"},
+        mentions=[],
+        thread_id="omt_for_om_root_1",
+        root_id="om_root_1",
+    )
+    dec_fu = fs.decode_event(ev_fu, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec_fu is not None and not dec_fu.msg.addressed_to_bot
+    assert engine.is_active_thread(channel.info.id, "oc_g1", "omt_for_om_root_1", "om_root_1")
+    channel.run_inbound({"decoded": dec_fu})
+
+    running_card = fake.sent()[-1]
+    assert running_card["path"] == "/open-apis/im/v1/messages/om_fu_1/reply"
+    assert running_card["reply_in_thread"] is True
+    assert running_card["msg_type"] == "interactive"
+    assert "⏳ Claude Code · 运行中…" in running_card["content"]
+
+    with x.h.ctx.session() as s:
+        run = s.scalars(select(tm.TeamRun).order_by(tm.TeamRun.created_at.desc())).first()
+        assert run is not None and run.chat_id == thread_chat_id
+
+    finish(x, run.id, "我的系统提示词分几层生效。")
+    reply_msg = fake.sent()[-1]
+    assert reply_msg["path"] == "/open-apis/im/v1/messages/om_fu_1/reply"
+    assert reply_msg["reply_in_thread"] is True
+    assert "分几层生效" in reply_msg["content"]
+    assert fake.patches, "status card should be patched when settled"
+    patch_mid, patch_body = fake.patches[-1]
+    assert patch_mid
+    assert "✅ Claude Code · 运行结束" in patch_body["content"]
+
+    # 3. 主群聊未 @ 及其他无关话题未 @ -> 全部静默丢弃（不调用富化接口，也不发送任何消息）
+    calls_before_drop = len(fake.calls)
+    for bad_mid, bad_tid in (("om_noise_main", ""), ("om_noise_other_thread", "omt_other")):
+        ev_bad = _event_payload(mid=bad_mid, chat_id="oc_g1", chat_type="group", content={"text": "闲聊"}, thread_id=bad_tid)
+        dec_bad = fs.decode_event(ev_bad, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+        assert dec_bad is not None
+        channel.run_inbound({"decoded": dec_bad})
+    assert len(fake.calls) == calls_before_drop and calls_before < calls_before_drop
+
+    # 4. 在活跃话题里免 @ 发 /archive -> 提示已归档并归档对应对话；之后免 @ 不再响应
+    ev_arch = _event_payload(
+        mid="om_arch_1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "/archive"},
+        thread_id="omt_for_om_root_1",
+        root_id="om_root_1",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_arch, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    arch_notice = fake.sent()[-1]
+    assert arch_notice["path"] == "/open-apis/im/v1/messages/om_arch_1/reply"
+    assert arch_notice["reply_in_thread"] is True
+    assert "🗄️ 话题已归档" in arch_notice["content"]
+    assert not engine.is_active_thread(channel.info.id, "oc_g1", "omt_for_om_root_1", "om_root_1")
+
+    with x.h.ctx.session() as s:
+        assert s.get(tm.TeamChat, thread_chat_id).status == "archived"
+
+    # 归档后免 @ 发消息 -> 静默忽略
+    sent_count = len(fake.sent())
+    ev_after_arch = _event_payload(
+        mid="om_after_arch",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "已归档后不该回复"},
+        thread_id="omt_for_om_root_1",
+        root_id="om_root_1",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_after_arch, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert len(fake.sent()) == sent_count
+
+    # 5. 已归档话题里重新 @ 机器人 -> 重开新对话并正常运行
+    ev_reopen = _event_payload(
+        mid="om_reopen_1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 重新开始"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        thread_id="omt_for_om_root_1",
+        root_id="om_root_1",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_reopen, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert "⏳ Claude Code · 运行中…" in fake.sent()[-1]["content"]
+    with x.h.ctx.session() as s:
+        reopened_route = s.scalar(select(tm.TeamChannelChatBinding).where(
+            tm.TeamChannelChatBinding.installation_id == x.feishu,
+            tm.TeamChannelChatBinding.thread_id == "omt_for_om_root_1",
+        ))
+        assert reopened_route is not None and reopened_route.chat_id != thread_chat_id
+        assert s.get(tm.TeamChat, reopened_route.chat_id).status == "active"
+
+
+def test_feishu_group_top_level_at_opens_isolated_thread_and_idle_auto_archive(
+    fake: FakeFeishu, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x, channel = _setup_feishu(fake)
+    engine = x.h.ctx.services["channels"]
+    _bind_alice(x, channel, fake)
+
+    # 群主聊天里两次直接 @ 机器人提问 -> 自动各开独立话题和独立 TeamChat
+    for mid, q in (("om_t1", "@_user_1 第一个问题"), ("om_t2", "@_user_1 第二个问题")):
+        ev = _event_payload(
+            mid=mid,
+            chat_id="oc_g1",
+            chat_type="group",
+            content={"text": q},
+            mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        )
+        channel.run_inbound({"decoded": fs.decode_event(ev, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    with x.h.ctx.session() as s:
+        bindings = list(s.scalars(select(tm.TeamChannelChatBinding).where(
+            tm.TeamChannelChatBinding.installation_id == x.feishu
+        ).order_by(tm.TeamChannelChatBinding.created_at)))
+        assert {b.thread_id for b in bindings} == {"omt_for_om_t1", "omt_for_om_t2"}
+        assert len({b.chat_id for b in bindings}) == 2
+        run_t1 = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == bindings[0].chat_id))
+        run_t2 = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == bindings[1].chat_id))
+
+    # 运行中即使设很短阈值也不归档
+    monkeypatch.setenv("AWB_CHANNEL_THREAD_IDLE_SEC", "1")
+    with x.h.ctx.session() as s:
+        b1 = s.get(tm.TeamChannelChatBinding, bindings[0].id)
+        b1.updated_at = "2020-01-01T00:00:00.000Z"
+    delay_running = engine.archive_idle_threads()
+    assert delay_running is not None
+    with x.h.ctx.session() as s:
+        assert s.get(tm.TeamChat, bindings[0].chat_id).status == "active"
+
+    # 完成两条话题运行并回传结果，再模拟超过空闲阈值 -> 自动归档并在话题里发提示
+    polled = x.h.client.post("/team/node/v1/poll", json={"resources": None, "runs": []}, headers=x.h.default_node["headers"])
+    assert polled.status_code == 200
+    dispatches = {
+        c["run"]["run_id"]: c["run"]
+        for c in polled.json()["result"]["commands"]
+        if c.get("type") == "run"
+    }
+    finish(x, run_t1.id, "第一个回复", dispatch=dispatches.get(run_t1.id))
+    finish(x, run_t2.id, "第二个回复", dispatch=dispatches.get(run_t2.id))
+    assert "✅ Claude Code · 运行结束" in fake.patches[-1][1]["content"]
+
+    with x.h.ctx.session() as s:
+        b1 = s.get(tm.TeamChannelChatBinding, bindings[0].id)
+        b1.updated_at = "2020-01-01T00:00:00.000Z"
+    engine.archive_idle_threads()
+
+    with x.h.ctx.session() as s:
+        assert s.get(tm.TeamChat, bindings[0].chat_id).status == "archived"
+        assert s.get(tm.TeamChat, bindings[1].chat_id).status == "active"
+    idle_notice = fake.sent()[-1]
+    assert idle_notice["path"] == "/open-apis/im/v1/messages/om_t1/reply"
+    assert idle_notice["reply_in_thread"] is True
+    assert "🗄️ 话题已归档" in idle_notice["content"]

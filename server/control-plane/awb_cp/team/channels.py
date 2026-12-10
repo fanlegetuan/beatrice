@@ -470,6 +470,7 @@ def register(router: APIRouter, ctx: TeamContext) -> None:
         tm.TeamChannelIssueOrigin.issue_id == issue.id)))
     ctx.bus.on("space.deleted", lambda session, **_: wake_job(session, "channel-supervisor"))
     ctx.jobs.add_deadline("channel-supervisor", supervisor.reconcile)
+    ctx.jobs.add_deadline("channel-thread-archive", engine.archive_idle_threads, threaded=True)
     channel_weaver.register(router, ctx, engine)
     if test_enabled:
         ce.FACTORIES["test"] = TestChannel

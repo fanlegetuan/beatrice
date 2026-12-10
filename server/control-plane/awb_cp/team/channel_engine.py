@@ -51,6 +51,7 @@ from awb_cp.team.core import (
     new_token,
     parse_iso,
     sha256_hex,
+    wake_job,
 )
 
 log = logging.getLogger("awb.team.channel")
@@ -67,6 +68,18 @@ RECONNECT_MAX_SEC = 60.0
 QUOTE_CHARS = 256
 #: /issue 建的任务跑完一次发回会话的结果最多多少字，其余看任务（multica fork issueResultRunes）
 ISSUE_RESULT_CHARS = 3000
+#: 飞书群聊话题多久无活动自动归档（秒）
+THREAD_IDLE_ARCHIVE_SEC = 30 * 60
+
+
+def _thread_idle_archive_sec() -> float:
+    raw = os.environ.get("AWB_CHANNEL_THREAD_IDLE_SEC", "").strip()
+    if not raw:
+        return float(THREAD_IDLE_ARCHIVE_SEC)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(THREAD_IDLE_ARCHIVE_SEC)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +237,11 @@ class OutboundMessage:
     quote: str = ""
     #: 这是一次运行的结果：chat = 对话的回复，issue = 渠道里 /issue 建的任务跑完一次。平台暂时够不到时适配器可以先压着
     result: str = ""
+    #: 运行状态卡片与话题绑定元数据
+    engine_label: str = ""
+    run_id: str = ""
+    route_id: str = ""
+    opened_thread_id: str = ""
 
 
 class Channel(Protocol):
@@ -331,6 +349,20 @@ def delivers_issue_results(channel_type: str) -> bool:
     return bool(getattr(FACTORIES.get(channel_type), "issue_results", False))
 
 
+def auto_group_threads(channel_type: str) -> bool:
+    cls = FACTORIES.get(channel_type)
+    return bool(cls and getattr(cls, "auto_group_threads", False))
+
+
+def _engine_label(engine: str, fallback: str = "") -> str:
+    key = (engine or "").strip().lower()
+    if key == "claude":
+        return "Claude Code"
+    if key == "codex":
+        return "Codex"
+    return (fallback or "Beatrice").strip()
+
+
 # ---------------------------------------------------------------------------
 # 指令（照 Multica fresh_command.go / issue_command.go）
 # ---------------------------------------------------------------------------
@@ -375,6 +407,14 @@ def is_help_command(body: str) -> bool:
     return _leading_command(body, "/help") is not None
 
 
+def is_archive_command(body: str) -> bool:
+    for cmd in ("/archive", "/close", "/done"):
+        hit = _leading_command(body, cmd)
+        if hit is not None and not hit[0].strip() and not hit[1].strip():
+            return True
+    return False
+
+
 _SENDER_ESCAPES = {"\\": "\\\\", "*": "\\*", "_": "\\_", "[": "\\[", "]": "\\]", "`": "\\`", "<": "&lt;", ">": "&gt;",
                    "&": "&amp;"}
 
@@ -414,6 +454,7 @@ ISSUE_USAGE, AGENT_OFFLINE, AGENT_ARCHIVED, INVOKE_DENIED = (
 TARGET_UNAVAILABLE, SSH_DISABLED, COMMAND_PENDING, INTERNAL_ERROR = (
     "target_unavailable", "ssh_disabled", "command_pending", "internal_error")
 HELP = "help"
+THREAD_PROMPT, THREAD_ARCHIVED = "thread_prompt", "thread_archived"
 
 
 @dataclass
@@ -489,11 +530,15 @@ COMMAND_PENDING_TEXT = "⚠️ 数字员工还在处理上一条操作，这条�
 CHAT_INTERNAL_ERROR_TEXT = "⚠️ 内部出错，这条消息没能处理，请再试一次。"
 FRESH_PENDING_TEXT = "✅ 已清空上下文，下一条消息会重新开始。"
 CHAT_STARTED_TEXT = "✅ 已开始新的 Beatrice 对话，下一条消息会进入这个对话。"
+THREAD_PROMPT_TEXT = "💡 小提示：直接说需求就好"
+THREAD_ARCHIVED_TEXT = "🗄️ 话题已归档"
+NO_ACTIVE_THREAD_TEXT = "当前没有进行中的话题。"
 HELP_TEXT = (
     "**Beatrice 机器人命令**\n\n"
     "- `/help` 查看命令。\n"
     "- `/new [消息]` 新开对话，可把消息作为第一条发送。\n"
     "- `/clear [消息]` 清空数字员工的当前对话上下文，保留聊天记录。\n"
+    "- `/archive` 归档当前话题（群聊中归档后不再自动回复，重新 @ 机器人可继续）。\n"
     "- `/issue <标题>` 创建任务并交给这名数字员工。任务描述可另起一行。\n\n"
     "群聊中请先 @ 机器人。"
 )
@@ -541,6 +586,10 @@ def reply_text(res: Result, channel_type: str, command_text: str) -> str:
         return FRESH_PENDING_TEXT
     if res.outcome == CHAT_STARTED:
         return CHAT_STARTED_TEXT
+    if res.outcome == THREAD_PROMPT:
+        return THREAD_PROMPT_TEXT
+    if res.outcome == THREAD_ARCHIVED:
+        return THREAD_ARCHIVED_TEXT if res.detail != "empty" else NO_ACTIVE_THREAD_TEXT
     if res.outcome == ISSUE_USAGE:
         return ISSUE_USAGE_WITH_MEDIA_TEXT if res.issue_usage_had_media else ISSUE_USAGE_TEXT
     if res.outcome == INGESTED and res.issue_identifier:
@@ -566,6 +615,107 @@ class Router:
         #: 后台活怎么起（测试里换成同步执行）
         self.spawn: Callable[[Callable[[], None]], None] = \
             lambda fn: threading.Thread(target=fn, name="team-channel", daemon=True).start()
+        self._thread_anchors: dict[tuple[str, str], str] = {}
+        self._thread_anchor_lock = threading.Lock()
+
+    def _remember_thread_anchor(self, inst_id: str, thread_id: str, message_id: str) -> None:
+        if not inst_id or not thread_id or not message_id:
+            return
+        with self._thread_anchor_lock:
+            if len(self._thread_anchors) > 4096:
+                self._thread_anchors.pop(next(iter(self._thread_anchors)))
+            self._thread_anchors[(inst_id, thread_id)] = message_id
+
+    def _thread_anchor(self, inst_id: str, thread_id: str) -> str:
+        with self._thread_anchor_lock:
+            return self._thread_anchors.get((inst_id, thread_id), "")
+
+    def _find_thread_binding(
+        self,
+        session: Session,
+        inst_id: str,
+        chat_id: str,
+        thread_id: str,
+        root_id: str = "",
+    ) -> tm.TeamChannelChatBinding | None:
+        if thread_id:
+            row = session.scalar(select(tm.TeamChannelChatBinding).where(
+                tm.TeamChannelChatBinding.installation_id == inst_id,
+                tm.TeamChannelChatBinding.external_chat_id == chat_id,
+                tm.TeamChannelChatBinding.thread_id == thread_id,
+            ))
+            if row is not None:
+                return row
+        if root_id:
+            row = session.scalar(select(tm.TeamChannelChatBinding).where(
+                tm.TeamChannelChatBinding.installation_id == inst_id,
+                tm.TeamChannelChatBinding.external_chat_id == chat_id,
+                tm.TeamChannelChatBinding.thread_id == f"root:{root_id}",
+            ))
+            if row is not None:
+                if thread_id:
+                    existing = session.scalar(select(tm.TeamChannelChatBinding.id).where(
+                        tm.TeamChannelChatBinding.installation_id == inst_id,
+                        tm.TeamChannelChatBinding.external_chat_id == chat_id,
+                        tm.TeamChannelChatBinding.thread_id == thread_id,
+                    ))
+                    if existing is None:
+                        row.thread_id = thread_id
+                        row.updated_at = iso()
+                return row
+        return None
+
+    def _find_active_thread_binding(
+        self,
+        session: Session,
+        inst_id: str,
+        chat_id: str,
+        thread_id: str,
+        root_id: str = "",
+    ) -> tuple[tm.TeamChannelChatBinding, tm.TeamChat] | None:
+        route = self._find_thread_binding(session, inst_id, chat_id, thread_id, root_id)
+        if route is None:
+            return None
+        chat = session.get(tm.TeamChat, route.chat_id)
+        if chat is None or chat.status != "active":
+            return None
+        return route, chat
+
+    def is_active_thread(self, installation_id: str, chat_id: str, thread_id: str, root_id: str = "") -> bool:
+        if not thread_id and not root_id:
+            return False
+        with self.ctx.session() as session:
+            return self._find_active_thread_binding(session, installation_id, chat_id, thread_id, root_id) is not None
+
+    def _bind_opened_thread(
+        self,
+        inst_id: str,
+        route_id: str,
+        run_id: str,
+        thread_id: str,
+        anchor_message_id: str,
+    ) -> None:
+        if not thread_id:
+            return
+        self._remember_thread_anchor(inst_id, thread_id, anchor_message_id)
+        if not route_id:
+            return
+        with self.ctx.session() as session:
+            route = session.get(tm.TeamChannelChatBinding, route_id)
+            if route is not None and (not route.thread_id or route.thread_id.startswith("root:")):
+                clash = session.scalar(select(tm.TeamChannelChatBinding.id).where(
+                    tm.TeamChannelChatBinding.installation_id == inst_id,
+                    tm.TeamChannelChatBinding.external_chat_id == route.external_chat_id,
+                    tm.TeamChannelChatBinding.thread_id == thread_id,
+                ))
+                if clash is None:
+                    route.thread_id = thread_id
+                    route.updated_at = iso()
+            if run_id:
+                delivery = session.get(tm.TeamChannelRunDelivery, run_id)
+                if delivery is not None and (not delivery.thread_id or delivery.thread_id.startswith("root:")):
+                    delivery.thread_id = thread_id
+            wake_job(session, "channel-thread-archive")
 
     # ---------------- 入口 ----------------
 
@@ -670,10 +820,16 @@ class Router:
     def _process(self, session: Session, msg: InboundMessage, *, bare_fresh: bool,
                  start_chat: bool) -> tuple[Result, Callable[[], None] | None]:
         inst = session.get(tm.TeamChannelInstallation, msg.installation_id)
-        # 3. 群里没叫机器人的不处理（在身份之前：没绑定的人在群里闲聊不会被发绑定链接刷屏）
+        root_id = str(msg.extra.get("root_id") or "")
+        thread_mode = msg.chat_type == GROUP and auto_group_threads(inst.channel_type)
+        # 3. 群里没叫机器人的不处理，但活跃话题内免 @ 直接接续（在身份之前：没绑定的人在群里闲聊不会被发绑定链接刷屏）
+        active_thread_pair = None
         if msg.chat_type == GROUP and not msg.addressed_to_bot:
-            _audit(session, inst, msg, "not_addressed")
-            return Result(DROPPED, "not_addressed"), None
+            if thread_mode and (msg.thread_id or root_id):
+                active_thread_pair = self._find_active_thread_binding(session, inst.id, msg.chat_id, msg.thread_id, root_id)
+            if active_thread_pair is None:
+                _audit(session, inst, msg, "not_addressed")
+                return Result(DROPPED, "not_addressed"), None
         # 4. 身份：平台账号 → Beatrice 账号，每条都重新确认还是团队空间成员
         binding = session.get(tm.TeamChannelUserBinding, (inst.id, msg.sender_id))
         if binding is None:
@@ -696,6 +852,28 @@ class Router:
         if not start_chat and not msg.force_fresh and is_help_command(msg.command_text):
             return Result(HELP), None
 
+        if not start_chat and not msg.force_fresh and is_archive_command(msg.command_text):
+            arch_route = (
+                self._find_thread_binding(session, inst.id, msg.chat_id, msg.thread_id, root_id)
+                if (msg.thread_id or root_id)
+                else session.scalar(select(tm.TeamChannelChatBinding).where(
+                    tm.TeamChannelChatBinding.installation_id == inst.id,
+                    tm.TeamChannelChatBinding.external_chat_id == msg.chat_id,
+                    tm.TeamChannelChatBinding.thread_id == "",
+                ))
+            )
+            arch_chat = session.get(tm.TeamChat, arch_route.chat_id) if arch_route is not None else None
+            if arch_route is not None and arch_chat is not None and arch_chat.status == "active":
+                now_ts = iso()
+                arch_chat.status = "archived"
+                arch_chat.updated_at = now_ts
+                arch_route.updated_at = now_ts
+                return Result(THREAD_ARCHIVED, chat_id=arch_chat.id, _route_id=arch_route.id), None
+            return Result(THREAD_ARCHIVED, detail="empty"), None
+
+        if thread_mode and msg.thread_id and msg.message_id:
+            self._remember_thread_anchor(inst.id, msg.thread_id, msg.message_id)
+
         # 7. /issue：建任务指派给这名员工，不进对话（Multica：命令本身不出现在 Chat 里）
         command = None if start_chat else parse_issue_command(msg.command_text)
         if command is not None:
@@ -706,12 +884,51 @@ class Router:
         # 光发 /clear、/new 也算带了输入的：用户选中的上下文（引用的消息）、附件（Multica persistStartedMessage）
         has_input = msg.has_selected_context or msg.has_media
 
+        # 群聊纯 @ 机器人（不带文字/附件/指令）：直接拉起话题并发一条引导语
+        if thread_mode and not start_chat and not msg.force_fresh and not msg.text.strip() and not has_input:
+            owner = inst.installer_id
+            if msg.thread_id or root_id:
+                route = self._find_thread_binding(session, inst.id, msg.chat_id, msg.thread_id, root_id)
+                chat = session.get(tm.TeamChat, route.chat_id) if route is not None else None
+                if chat is None or chat.status != "active" or chat.user_id != owner:
+                    chat = self._new_chat(session, inst, owner)
+                    if route is None:
+                        tid = msg.thread_id or f"root:{root_id or msg.message_id}"
+                        route = tm.TeamChannelChatBinding(
+                            id=new_id("tchb"), installation_id=inst.id, space_id=inst.space_id,
+                            external_chat_id=msg.chat_id, thread_id=tid, chat_type=GROUP,
+                            chat_id=chat.id, pending_fresh=False, created_at=iso(), updated_at=iso())
+                        session.add(route)
+                    else:
+                        route.chat_id, route.pending_fresh, route.updated_at = chat.id, False, iso()
+                else:
+                    route.updated_at = iso()
+            else:
+                chat = self._new_chat(session, inst, owner)
+                route = tm.TeamChannelChatBinding(
+                    id=new_id("tchb"), installation_id=inst.id, space_id=inst.space_id,
+                    external_chat_id=msg.chat_id, thread_id=f"root:{msg.message_id}", chat_type=GROUP,
+                    chat_id=chat.id, pending_fresh=False, created_at=iso(), updated_at=iso())
+                session.add(route)
+            session.flush()
+            wake_job(session, "channel-thread-archive")
+            return Result(THREAD_PROMPT, chat_id=chat.id, _route_id=route.id), None
+
         # 5-6. 找到这个平台会话现在接着的 Team 对话；群会话归连接机器人的人（Multica: creator=installer）
         owner = inst.installer_id if msg.chat_type == GROUP else user_id
-        route = session.scalar(select(tm.TeamChannelChatBinding).where(
-            tm.TeamChannelChatBinding.installation_id == inst.id,
-            tm.TeamChannelChatBinding.external_chat_id == msg.chat_id,
-            tm.TeamChannelChatBinding.thread_id == msg.thread_id))
+        if thread_mode:
+            if msg.thread_id or root_id:
+                route = self._find_thread_binding(session, inst.id, msg.chat_id, msg.thread_id, root_id)
+                binding_thread_id = msg.thread_id or f"root:{root_id or msg.message_id}"
+            else:
+                route = None
+                binding_thread_id = f"root:{msg.message_id}"
+        else:
+            route = session.scalar(select(tm.TeamChannelChatBinding).where(
+                tm.TeamChannelChatBinding.installation_id == inst.id,
+                tm.TeamChannelChatBinding.external_chat_id == msg.chat_id,
+                tm.TeamChannelChatBinding.thread_id == msg.thread_id))
+            binding_thread_id = msg.thread_id
         chat = session.get(tm.TeamChat, route.chat_id) if route is not None else None
         if start_chat or msg.force_fresh:
             # 新的上下文从这条开始：之后数字员工翻聊天记录只看得到这之后的（Multica channel context revision）
@@ -724,18 +941,25 @@ class Router:
             if route is None:
                 route = tm.TeamChannelChatBinding(
                     id=new_id("tchb"), installation_id=inst.id, space_id=inst.space_id, external_chat_id=msg.chat_id,
-                    thread_id=msg.thread_id, chat_type=msg.chat_type, chat_id=chat.id, pending_fresh=False,
+                    thread_id=binding_thread_id, chat_type=msg.chat_type, chat_id=chat.id, pending_fresh=False,
                     created_at=iso(), updated_at=iso())
                 session.add(route)
             route.chat_id, route.pending_fresh, route.updated_at = chat.id, False, iso()
             route.context_since, route.context_start_message_id = None, ""
+        else:
+            route.updated_at = iso()
         if context_since is not None:
             route.context_since, route.context_start_message_id = context_since, context_start
+        session.flush()
         route_log = {"_route_id": route.id, "_context_since": route.context_since or ""}
         if start_chat and not msg.text.strip() and not has_input:
+            if thread_mode:
+                wake_job(session, "channel-thread-archive")
             return Result(CHAT_STARTED, chat_id=chat.id, **route_log), None
         if bare_fresh and not has_input:
             route.pending_fresh, route.updated_at = True, iso()
+            if thread_mode:
+                wake_job(session, "channel-thread-archive")
             return Result(FRESH_PENDING, chat_id=chat.id, **route_log), None
 
         # 8. 写消息、入队运行（群里的消息标上是谁说的：同一段对话里有好几个人）
@@ -754,25 +978,37 @@ class Router:
         except TeamError as error:
             return refused(error), None
         route.pending_fresh, route.updated_at = False, iso()
+        if thread_mode:
+            wake_job(session, "channel-thread-archive")
         if hook is not None:
             _run_hook(session, hook.on_appended, inst, msg)
         # 回复里引用的是写进对话的那条（含引用的历史，Multica sealedInputQuote）
         quote = "\n\n".join(p for p in (msg.context.strip(), msg.text) if p)
         session.add(tm.TeamChannelRunDelivery(
             run_id=sent["run_id"], installation_id=inst.id, space_id=inst.space_id, external_chat_id=msg.chat_id,
-            thread_id=msg.thread_id, reply_to=msg.message_id, chat_type=msg.chat_type, sender_id=msg.sender_id,
+            thread_id=route.thread_id, reply_to=msg.message_id, chat_type=msg.chat_type, sender_id=msg.sender_id,
             sender_name=msg.sender_name[:128], quote=quote[:QUOTE_CHARS], status="pending",
             created_at=iso()))
         seed = sent.get("title_seed")
         chat_id = chat.id
-        anchor = OutboundMessage(chat_id=msg.chat_id, text="", chat_type=msg.chat_type, thread_id=msg.thread_id,
-                                 reply_to=msg.message_id, sender_id=msg.sender_id)
+        anchor = OutboundMessage(
+            chat_id=msg.chat_id,
+            text="",
+            chat_type=msg.chat_type,
+            thread_id=route.thread_id,
+            reply_to=msg.message_id,
+            sender_id=msg.sender_id,
+            sender_name=msg.sender_name,
+            engine_label=_engine_label(employee.engine, employee.name),
+            run_id=sent["run_id"],
+            route_id=route.id,
+        )
 
         def after() -> None:
             if seed:
                 title, emp_id, engine, text = seed
                 chats.generate_title_async(chat_id, emp_id, engine, title, text, "zh-CN")
-            self._notify(inst.id, "on_ingested", anchor)
+            self._notify_ingested(inst.id, anchor)
 
         return Result(INGESTED, chat_id=chat.id, run_id=sent["run_id"], **route_log), after
 
@@ -841,14 +1077,21 @@ class Router:
                               reply_to=msg.message_id, sender_id=msg.sender_id, sender_name=msg.sender_name,
                               quote=visible[:QUOTE_CHARS],
                               direct_user_id=msg.sender_id if res.outcome == NEEDS_BINDING and msg.chat_type == GROUP
-                              else "")
+                              else "",
+                              route_id=res._route_id)
         if res.outcome in STATUS_NOTICES and msg.chat_type == GROUP:
             # 状态通知只发进会话，不引用、不 @ 这条（Multica：可能是在回之前积压的输入）
             out.reply_to = out.quote = out.sender_name = ""
+        elif res.outcome in (THREAD_PROMPT, THREAD_ARCHIVED) and msg.chat_type == GROUP:
+            out.sender_name = ""
 
         def send() -> None:
             try:
                 self.supervisor.send(msg.installation_id, out)
+                if out.opened_thread_id and out.route_id:
+                    self._bind_opened_thread(
+                        msg.installation_id, out.route_id, "", out.opened_thread_id, msg.message_id
+                    )
             except Exception as error:  # noqa: BLE001 - 回执发不出去不影响消息本身
                 log.warning("channel reply (%s) to %s failed: %s", res.outcome, msg.installation_id, error)
 
@@ -879,10 +1122,13 @@ class Router:
             text = f"⚠️ {run.error or run.failure_reason or '未知错误'}"
         else:
             text = ""
+        employee = session.get(tm.TeamEmployee, run.employee_id) if run.employee_id else None
+        engine_label = _engine_label(employee.engine, employee.name) if employee is not None else ""
         run_id, inst_id, completed = delivery.run_id, delivery.installation_id, run.status == "completed"
         out = OutboundMessage(chat_id=delivery.external_chat_id, text=text, chat_type=delivery.chat_type,
                               thread_id=delivery.thread_id, reply_to=delivery.reply_to, sender_id=delivery.sender_id,
-                              sender_name=delivery.sender_name, quote=delivery.quote, result="chat")
+                              sender_name=delivery.sender_name, quote=delivery.quote, result="chat",
+                              engine_label=engine_label, run_id=run_id)
         if not text.strip():
             delivery.status = "skipped"
         reply_run = run.id
@@ -943,6 +1189,15 @@ class Router:
             row = session.get(tm.TeamChannelRunDelivery, run_id)
             if row is not None:
                 row.status, row.error, row.sent_at = status, error, iso()
+                if out.chat_type == GROUP and row.thread_id:
+                    binding = session.scalar(select(tm.TeamChannelChatBinding).where(
+                        tm.TeamChannelChatBinding.installation_id == inst_id,
+                        tm.TeamChannelChatBinding.external_chat_id == out.chat_id,
+                        tm.TeamChannelChatBinding.thread_id == row.thread_id,
+                    ))
+                    if binding is not None:
+                        binding.updated_at = iso()
+                    wake_job(session, "channel-thread-archive")
         # 失败通知虽然发到了，也不是完成：只有完成的回复发出去才贴「Done」（Multica）
         self._notify(inst_id, "on_settled", out, completed and status == "sent")
 
@@ -955,6 +1210,19 @@ class Router:
     def read_file(self, blob_id: str) -> bytes:
         return read_blob(self.ctx, blob_id)
 
+    def _notify_ingested(self, inst_id: str, anchor: OutboundMessage) -> None:
+        def run() -> None:
+            try:
+                self.supervisor.call(inst_id, "on_ingested", anchor)
+                if anchor.opened_thread_id and anchor.route_id:
+                    self._bind_opened_thread(
+                        inst_id, anchor.route_id, anchor.run_id, anchor.opened_thread_id, anchor.reply_to
+                    )
+            except Exception as error:  # noqa: BLE001
+                log.warning("channel %s on_ingested failed: %s", inst_id, error)
+
+        self.spawn(run)
+
     def _notify(self, inst_id: str, method: str, *args: Any) -> None:
         """调适配器的可选回执方法（表情这类锦上添花的事），失败只记日志。"""
         def run() -> None:
@@ -964,6 +1232,82 @@ class Router:
                 log.warning("channel %s %s failed: %s", inst_id, method, error)
 
         self.spawn(run)
+
+    def archive_idle_threads(self) -> float | None:
+        """空闲超时后自动归档群聊话题，并向话题内发送归档提示。"""
+        idle_sec = _thread_idle_archive_sec()
+        if idle_sec <= 0:
+            return None
+        now_iso = iso()
+        now_dt = parse_iso(now_iso)
+        if now_dt is None:
+            return None
+        next_delay = float("inf")
+        to_notify: list[tuple[str, OutboundMessage]] = []
+        with self.ctx.session() as session:
+            rows = session.execute(
+                select(tm.TeamChannelChatBinding, tm.TeamChat, tm.TeamChannelInstallation)
+                .join(tm.TeamChat, tm.TeamChat.id == tm.TeamChannelChatBinding.chat_id)
+                .join(tm.TeamChannelInstallation, tm.TeamChannelInstallation.id == tm.TeamChannelChatBinding.installation_id)
+                .where(
+                    tm.TeamChannelChatBinding.chat_type == GROUP,
+                    tm.TeamChannelChatBinding.thread_id != "",
+                    tm.TeamChat.status == "active",
+                    tm.TeamChannelInstallation.status == "active",
+                )
+            ).all()
+            for route, chat, inst in rows:
+                if not auto_group_threads(inst.channel_type) or route.thread_id.startswith("root:"):
+                    continue
+                running = session.scalar(select(tm.TeamRun.id).where(
+                    tm.TeamRun.chat_id == chat.id,
+                    tm.TeamRun.status.notin_(list(TERMINAL)),
+                ).limit(1))
+                pending_delivery = session.scalar(select(tm.TeamChannelRunDelivery.run_id).where(
+                    tm.TeamChannelRunDelivery.installation_id == inst.id,
+                    tm.TeamChannelRunDelivery.external_chat_id == route.external_chat_id,
+                    tm.TeamChannelRunDelivery.thread_id == route.thread_id,
+                    tm.TeamChannelRunDelivery.status == "pending",
+                ).limit(1))
+                if running is not None or pending_delivery is not None:
+                    next_delay = min(next_delay, 60.0)
+                    continue
+                last_dt = parse_iso(route.updated_at) or parse_iso(chat.updated_at)
+                if last_dt is None:
+                    continue
+                elapsed = (now_dt - last_dt).total_seconds()
+                if elapsed < idle_sec:
+                    next_delay = min(next_delay, max(5.0, idle_sec - elapsed))
+                    continue
+                chat.status = "archived"
+                chat.updated_at = now_iso
+                route.updated_at = now_iso
+                reply_to = self._thread_anchor(inst.id, route.thread_id)
+                if not reply_to:
+                    reply_to = session.scalar(select(tm.TeamChannelRunDelivery.reply_to).where(
+                        tm.TeamChannelRunDelivery.installation_id == inst.id,
+                        tm.TeamChannelRunDelivery.external_chat_id == route.external_chat_id,
+                        tm.TeamChannelRunDelivery.thread_id == route.thread_id,
+                        tm.TeamChannelRunDelivery.reply_to != "",
+                    ).order_by(tm.TeamChannelRunDelivery.created_at.desc()).limit(1)) or ""
+                to_notify.append((
+                    inst.id,
+                    OutboundMessage(
+                        chat_id=route.external_chat_id,
+                        text=THREAD_ARCHIVED_TEXT,
+                        chat_type=GROUP,
+                        thread_id=route.thread_id,
+                        reply_to=reply_to,
+                    ),
+                ))
+        for inst_id, out in to_notify:
+            if not out.reply_to:
+                continue
+            try:
+                self.supervisor.send(inst_id, out)
+            except Exception as error:  # noqa: BLE001
+                log.warning("channel idle archive notice failed (%s): %s", inst_id, error)
+        return next_delay if next_delay != float("inf") else None
 
 
 _INLINE_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(attachment://([0-9A-Za-z_-]+)\)")
