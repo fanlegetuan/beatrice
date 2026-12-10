@@ -33,7 +33,7 @@
   "fieldRequired": "入力してください",
   "appInUse": "この認証情報は別のデジタル社員が使用中です",
   "alreadyConnected": "このデジタル社員はすでにこのプラットフォームに接続しています。先に切断してください。",
-  "credentialsInvalid": "DingTalk がこの AppKey / AppSecret を受け付けませんでした。確認してからもう一度接続してください。",
+  "credentialsInvalid": "認証情報がプラットフォームに拒否されました。確認してからもう一度接続してください。",
   "minLength": "{{count}} 文字以上",
   "notConnected": "未接続",
   "connectedAt": "{{date}} に接続",

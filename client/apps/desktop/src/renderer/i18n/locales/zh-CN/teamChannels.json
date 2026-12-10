@@ -33,7 +33,7 @@
   "fieldRequired": "请填写完整",
   "appInUse": "这个凭证已被另一名数字员工使用",
   "alreadyConnected": "这名数字员工已经连了这个平台，先断开再连",
-  "credentialsInvalid": "钉钉没认这组 AppKey / AppSecret，请检查后再连接。",
+  "credentialsInvalid": "凭证校验未通过，请检查 AppKey / App ID 与密钥后再连接。",
   "minLength": "至少 {{count}} 个字符",
   "notConnected": "未连接",
   "connectedAt": "{{date}} 连接",

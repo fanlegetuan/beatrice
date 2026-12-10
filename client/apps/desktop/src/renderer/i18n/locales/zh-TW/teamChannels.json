@@ -33,7 +33,7 @@
   "fieldRequired": "請填寫完整",
   "appInUse": "這個憑證已被另一名數字員工使用",
   "alreadyConnected": "這名數字員工已連了這個平台，請先中斷再連",
-  "credentialsInvalid": "釘釘不認這組 AppKey / AppSecret，請檢查後再連線。",
+  "credentialsInvalid": "憑證校驗未通過，請檢查 AppKey / App ID 與密鑰後再連線。",
   "minLength": "至少 {{count}} 個字元",
   "notConnected": "未連線",
   "connectedAt": "{{date}} 連線",

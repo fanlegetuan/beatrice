@@ -35,9 +35,12 @@ const NONE: ChannelInstallation[] = [];
 export function ChannelsSettings() {
   const { t } = useTranslation('teamChannels');
   const spaceId = useTeamSpaceId();
-  const { enabled } = useChannelsConfig();
+  const { enabled, types } = useChannelsConfig();
   const installs = useQuery(spaceChannelsOptions(spaceId, enabled), teamQueryClient).data ?? NONE;
-  const [type, setType] = useState<ChannelType>('dingtalk');
+  const visibleTypes: readonly ChannelType[] = types.length > 0 ? types.map((item) => item.type) : CHANNEL_TYPES;
+  const [selectedType, setSelectedType] = useState<ChannelType | null>(null);
+  const type: ChannelType =
+    selectedType && visibleTypes.includes(selectedType) ? selectedType : (visibleTypes[0] ?? 'dingtalk');
   const disconnect = useDisconnectChannel(spaceId);
   const { space } = useSpace(spaceId);
   const rows = installs.filter((i) => i.channel_type === type);
@@ -45,8 +48,8 @@ export function ChannelsSettings() {
   return (
     <SettingsTab description={t('settingsIntro')}>
       <div role="tablist" className="flex gap-1">
-        {CHANNEL_TYPES.map((id) => (
-          <button key={id} type="button" role="tab" aria-selected={type === id} onClick={() => setType(id)}
+        {visibleTypes.map((id) => (
+          <button key={id} type="button" role="tab" aria-selected={type === id} onClick={() => setSelectedType(id)}
             className={cn(
               'flex h-8 items-center gap-2 rounded-md px-3 text-13 transition-colors',
               type === id

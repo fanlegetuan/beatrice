@@ -57,7 +57,9 @@ export function ConnectionChip({ connection }: { connection: ChannelInstallation
 /** 一行副标题：钉钉显示 AppKey，泛微显示第一条回调时记下的机器人名字，再加连接时间 */
 export function connectionSummary(t: TFunction, inst: ChannelInstallation): string {
   const parts: string[] = [];
-  if (inst.config.app_key) parts.push(`AppKey ${inst.config.app_key}`);
+  if (inst.config.app_key) {
+    parts.push(`${inst.channel_type === 'feishu' ? 'App ID' : 'AppKey'} ${inst.config.app_key}`);
+  }
   if (inst.bot_name) parts.push(inst.bot_name);
   parts.push(t('connectedAt', { date: new Date(inst.created_at).toLocaleDateString() }));
   return parts.join(' · ');

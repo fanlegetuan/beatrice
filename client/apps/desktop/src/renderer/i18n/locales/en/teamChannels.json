@@ -33,7 +33,7 @@
   "fieldRequired": "Fill in this field",
   "appInUse": "Another digital employee already uses this credential",
   "alreadyConnected": "This digital employee is already connected to this platform. Disconnect it first.",
-  "credentialsInvalid": "DingTalk rejected this AppKey / AppSecret. Check them and try again.",
+  "credentialsInvalid": "Credentials were rejected by the platform. Check them and try again.",
   "minLength": "At least {{count}} characters",
   "notConnected": "Not connected",
   "connectedAt": "Connected {{date}}",

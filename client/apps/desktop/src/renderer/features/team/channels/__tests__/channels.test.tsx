@@ -191,4 +191,30 @@ describe('员工详情 · 集成 · 连接状态', () => {
     expect(screen.queryByTestId('channel-installation')).toBeNull();
     expect(confirm).toHaveBeenCalledOnce();
   });
+
+  it('只开启飞书时默认选中飞书页签并显示 App ID', async () => {
+    const feishuOnlyConfig = {
+      enabled: true,
+      types: [
+        { type: 'feishu', callback_url: '', fields: [{ key: 'app_key', secret: false, min_len: 1 }, { key: 'app_secret', secret: true, min_len: 1 }] },
+      ],
+    };
+    const feishuInstall = {
+      ...DING,
+      id: 'tchi_fs',
+      channel_type: 'feishu',
+      config: { app_key: 'cli_1' },
+      bot_name: '饭团',
+      bound_user_ids: [],
+      groups: [],
+    };
+    api.get.mockImplementation((path: string) => Promise.resolve(
+      path === '/team/v1/channels/config' ? feishuOnlyConfig : path.endsWith('/channels') ? [feishuInstall] : []));
+    render(<ChannelsSettings />);
+    const row = await screen.findByTestId('channel-installation');
+    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    expect(screen.getByRole('tab', { name: /platform\.feishu/ }).getAttribute('aria-selected')).toBe('true');
+    expect(row.textContent).toContain('App ID cli_1');
+    expect(row.textContent).toContain('饭团');
+  });
 });
