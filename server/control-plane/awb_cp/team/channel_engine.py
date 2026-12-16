@@ -68,8 +68,8 @@ RECONNECT_MAX_SEC = 60.0
 QUOTE_CHARS = 256
 #: /issue 建的任务跑完一次发回会话的结果最多多少字，其余看任务（multica fork issueResultRunes）
 ISSUE_RESULT_CHARS = 3000
-#: 飞书群聊话题多久无活动自动归档（秒）
-THREAD_IDLE_ARCHIVE_SEC = 30 * 60
+#: 飞书群聊话题多久无活动自动归档（秒，默认 7 天）
+THREAD_IDLE_ARCHIVE_SEC = 7 * 24 * 60 * 60
 
 
 def _thread_idle_archive_sec() -> float:

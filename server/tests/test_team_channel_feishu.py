@@ -825,6 +825,11 @@ def test_feishu_group_top_level_at_opens_isolated_thread_and_idle_auto_archive(
         run_t1 = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == bindings[0].chat_id))
         run_t2 = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == bindings[1].chat_id))
 
+    # 默认空闲归档阈值为 7 天
+    monkeypatch.delenv("AWB_CHANNEL_THREAD_IDLE_SEC", raising=False)
+    assert ce.THREAD_IDLE_ARCHIVE_SEC == 7 * 24 * 60 * 60
+    assert ce._thread_idle_archive_sec() == float(7 * 24 * 60 * 60)
+
     # 运行中即使设很短阈值也不归档
     monkeypatch.setenv("AWB_CHANNEL_THREAD_IDLE_SEC", "1")
     with x.h.ctx.session() as s:
