@@ -47,7 +47,7 @@
 ### 飞书
 
 1. **创建应用并开通权限**：在[飞书开放平台](https://open.feishu.cn/app)创建**企业自建应用** → 开启**机器人**能力 → 在「权限管理」开通以下权限：
-   - 消息收发：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message.group_msg`（应用身份读取群聊消息，支持在活跃话题内免 `@` 直接追问）、`im:message:readonly`、`im:message:send_as_bot`
+   - 消息收发：`im:message`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message.group_msg`（Tenant token / 应用身份读取群聊消息，注意不是 User token 的 `im:message.group_msg:get_as_user`，开通并发布版本后支持在活跃话题内免 `@` 直接追问）、`im:message:readonly`、`im:message:send_as_bot`
    - 媒体、卡片与上下文：`im:resource`（图片/文件收发）、`im:message:update` / `cardkit:card:write`（状态卡片更新）、`im:message.reactions:write_only`（`Typing` 处理中表情回执）、`im:chat:read`（群名读取）、`contact:contact.base:readonly`（成员姓名读取）
 2. **先在 Beatrice 建立长连接**：在管理端「平台设置 → 聊天工具渠道」启用飞书，并填入 `App ID`（Client ID）与 `App Secret`（Client Secret）连接目标数字员工，确认状态变为**已连接**。
 3. **配置长连接事件订阅**：回到飞书开放平台「事件与回调 → 事件配置」，将订阅方式设为**使用长连接接收事件**并保存，添加事件 **`im.message.receive_v1`（接收消息）**。

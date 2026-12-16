@@ -859,3 +859,296 @@ def test_feishu_group_top_level_at_opens_isolated_thread_and_idle_auto_archive(
     assert idle_notice["path"] == "/open-apis/im/v1/messages/om_t1/reply"
     assert idle_notice["reply_in_thread"] is True
     assert "🗄️ 话题已归档" in idle_notice["content"]
+
+
+def test_feishu_non_chat_group_commands_do_not_open_dead_threads_and_thread_issue_delivers_in_thread(
+    fake: FakeFeishu,
+) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    # 1. 主群聊里的 /help、/issue、空 /archive 不应以 reply_in_thread=True 拉起未绑定的空话题
+    for mid, text in (
+        ("om_help_main", "@_user_1 /help"),
+        ("om_issue_main", "@_user_1 /issue 主群建任务"),
+        ("om_arch_empty", "@_user_1 /archive"),
+    ):
+        ev = _event_payload(
+            mid=mid,
+            chat_id="oc_g1",
+            chat_type="group",
+            content={"text": text},
+            mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        )
+        channel.run_inbound({"decoded": fs.decode_event(ev, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+        reply = fake.sent()[-1]
+        assert reply["path"] == f"/open-apis/im/v1/messages/{mid}/reply"
+        assert reply["reply_in_thread"] is False
+
+    # 2. 活跃话题内的 /help 和 /issue 仍留在原话题内，且 /issue 完成结果回传到该话题
+    ev_start = _event_payload(
+        mid="om_th_root",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_start, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    ev_th_help = _event_payload(
+        mid="om_th_help",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "/help"},
+        thread_id="omt_for_om_th_root",
+        root_id="om_th_root",
+        parent_id="om_th_root",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_th_help, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    help_reply = fake.sent()[-1]
+    assert help_reply["path"] == "/open-apis/im/v1/messages/om_th_help/reply"
+    assert help_reply["reply_in_thread"] is True
+
+    ev_th_issue = _event_payload(
+        mid="om_th_issue",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "/issue 话题内建任务"},
+        thread_id="omt_for_om_th_root",
+        root_id="om_th_root",
+        parent_id="om_th_root",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_th_issue, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    issue_ack = fake.sent()[-1]
+    assert issue_ack["path"] == "/open-apis/im/v1/messages/om_th_issue/reply"
+    assert issue_ack["reply_in_thread"] is True
+
+    from awb_cp.team.core import iso
+
+    with x.h.ctx.session() as s:
+        issue = s.scalars(select(tm.TeamIssue).where(tm.TeamIssue.title == "话题内建任务")).first()
+        assert issue is not None
+        run = s.scalars(select(tm.TeamRun).where(tm.TeamRun.issue_id == issue.id)).first()
+        assert run is not None
+        run_id = run.id
+        s.add(
+            tm.TeamComment(
+                id="tcmt_th_issue_1",
+                issue_id=issue.id,
+                space_id=issue.space_id,
+                author_type="employee",
+                author_id=x.emp,
+                content="已完成修复",
+                type="comment",
+                thread_root_id="tcmt_th_issue_1",
+                source_run_id=run_id,
+                created_at=iso(),
+                updated_at=iso(),
+            )
+        )
+    polled = x.h.client.post("/team/node/v1/poll", json={"resources": None, "runs": []}, headers=x.h.default_node["headers"])
+    assert polled.status_code == 200
+    dispatch = next(
+        c["run"]
+        for c in polled.json()["result"]["commands"]
+        if c.get("type") == "run" and c["run"]["run_id"] == run_id
+    )
+    x.h.start_dispatch(dispatch, {"work_dir": "/w"})
+    done = x.h.client.post(
+        f"/team/node/v1/runs/{run_id}/complete",
+        headers=x.h.default_node["headers"],
+        json={"output": "done", "session_id": "s1", "work_dir": "/w"},
+    )
+    assert done.status_code == 200, done.text
+    issue_res = fake.sent()[-1]
+    assert issue_res["path"] == "/open-apis/im/v1/messages/om_th_issue/reply"
+    assert issue_res["reply_in_thread"] is True
+    assert "已完成修复" in issue_res["content"]
+
+
+def test_feishu_deliver_promotes_thread_binding_when_status_card_fails(
+    fake: FakeFeishu, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x, channel = _setup_feishu(fake)
+    engine = x.h.ctx.services["channels"]
+    _bind_alice(x, channel, fake)
+
+    # 模拟 on_ingested 发状态卡时失败，未能提前回写 opened_thread_id
+    def fail_on_ingested(_out: ce.OutboundMessage) -> None:
+        raise RuntimeError("transient card error")
+
+    monkeypatch.setattr(fs.FeishuChannel, "on_ingested", lambda self, out: fail_on_ingested(out))
+
+    ev_q = _event_payload(
+        mid="om_card_fail",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 帮我查日志"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_q, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    with x.h.ctx.session() as s:
+        route = s.scalar(select(tm.TeamChannelChatBinding).where(tm.TeamChannelChatBinding.installation_id == x.feishu))
+        assert route is not None and route.thread_id == "root:om_card_fail"
+        run = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == route.chat_id))
+        assert run is not None
+
+    # 最终回复由 _deliver 发出并拉起话题，应把 route 和 delivery 的 thread_id 一并晋升为 omt_for_om_card_fail
+    finish(x, run.id, "查到了，已定位。")
+    with x.h.ctx.session() as s:
+        route = s.scalar(select(tm.TeamChannelChatBinding).where(tm.TeamChannelChatBinding.installation_id == x.feishu))
+        delivery = s.get(tm.TeamChannelRunDelivery, run.id)
+        assert route is not None and route.thread_id == "omt_for_om_card_fail"
+        assert delivery is not None and delivery.thread_id == "omt_for_om_card_fail"
+
+    assert engine.is_active_thread(channel.info.id, "oc_g1", "omt_for_om_card_fail")
+
+
+def test_feishu_main_group_quote_reply_isolation_and_active_thread_root_quote_skip(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    engine = x.h.ctx.services["channels"]
+    _bind_alice(x, channel, fake)
+
+    fake.parent_messages["om_plain_0"] = [
+        {
+            "message_id": "om_plain_0",
+            "msg_type": "text",
+            "sender": {"id": "ou_bob", "sender_type": "user"},
+            "body": {"content": json.dumps({"text": "线上接口超时了"})},
+        }
+    ]
+    fake.parent_messages["om_quote_1"] = [
+        {
+            "message_id": "om_quote_1",
+            "msg_type": "text",
+            "sender": {"id": "ou_alice", "sender_type": "user"},
+            "body": {"content": json.dumps({"text": "第一个引用问题"})},
+        }
+    ]
+    fake.parent_messages["om_mid_reply"] = [
+        {
+            "message_id": "om_mid_reply",
+            "msg_type": "text",
+            "sender": {"id": "ou_bob", "sender_type": "user"},
+            "body": {"content": json.dumps({"text": "补充报错堆栈"})},
+        }
+    ]
+
+    # 1. 主群里两次引用同一条普通消息 om_plain_0 并 @ 机器人（thread_id=""，root_id="om_plain_0"）-> 各开独立话题不串线
+    for mid, text in (("om_quote_1", "@_user_1 第一个引用问题"), ("om_quote_2", "@_user_1 第二个引用问题")):
+        ev = _event_payload(
+            mid=mid,
+            chat_id="oc_g1",
+            chat_type="group",
+            content={"text": text},
+            mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+            parent_id="om_plain_0",
+            root_id="om_plain_0",
+            thread_id="",
+        )
+        channel.run_inbound({"decoded": fs.decode_event(ev, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    with x.h.ctx.session() as s:
+        bindings = list(s.scalars(select(tm.TeamChannelChatBinding).where(
+            tm.TeamChannelChatBinding.installation_id == x.feishu
+        ).order_by(tm.TeamChannelChatBinding.created_at)))
+        assert {b.thread_id for b in bindings} == {"omt_for_om_quote_1", "omt_for_om_quote_2"}
+        assert len({b.chat_id for b in bindings}) == 2
+        first_user_msg = s.scalars(select(tm.TeamChatMessage).where(
+            tm.TeamChatMessage.chat_id == bindings[0].chat_id,
+            tm.TeamChatMessage.role == "user",
+        )).first()
+        assert first_user_msg is not None and "线上接口超时了" in first_user_msg.content
+
+    # 2. 主群里未 @ 引用 om_quote_1（thread_id=""，root_id="om_quote_1"）-> 不算活跃话题，应静默丢弃
+    assert not engine.is_active_thread(channel.info.id, "oc_g1", "", "om_quote_1")
+    sent_before_noise = len(fake.sent())
+    ev_main_quote_noise = _event_payload(
+        mid="om_quote_noise",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "只是引用闲聊"},
+        parent_id="om_quote_1",
+        root_id="om_quote_1",
+        thread_id="",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_main_quote_noise, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert len(fake.sent()) == sent_before_noise
+
+    # 3. 活跃话题内普通追问（飞书默认 parent_id == root_id）不重复拉取根消息，且裸发 /clear 干净生效不重跑根消息
+    get_msg_calls_before = sum(1 for m, p, _ in fake.calls if m == "GET" and p.startswith("/open-apis/im/v1/messages/"))
+    ev_clear = _event_payload(
+        mid="om_th_clear",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "/clear"},
+        parent_id="om_quote_1",
+        root_id="om_quote_1",
+        thread_id="omt_for_om_quote_1",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_clear, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    get_msg_calls_after = sum(1 for m, p, _ in fake.calls if m == "GET" and p.startswith("/open-apis/im/v1/messages/"))
+    assert get_msg_calls_after == get_msg_calls_before
+    assert "✅ 已清空上下文" in fake.sent()[-1]["content"]
+
+    # 4. 活跃话题内显式引用另一条消息（parent_id != root_id）仍正常拉取引用内容
+    ev_explicit_quote = _event_payload(
+        mid="om_th_exp_quote",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "看这条堆栈"},
+        parent_id="om_mid_reply",
+        root_id="om_quote_1",
+        thread_id="omt_for_om_quote_1",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_explicit_quote, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    with x.h.ctx.session() as s:
+        latest_msg = s.scalars(select(tm.TeamChatMessage).where(
+            tm.TeamChatMessage.role == "user"
+        ).order_by(tm.TeamChatMessage.created_at.desc(), tm.TeamChatMessage.id.desc())).first()
+        assert latest_msg is not None and "补充报错堆栈" in latest_msg.content and "看这条堆栈" in latest_msg.content
+
+
+def test_feishu_topic_group_treated_as_group_with_thread_auto_reply(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    # 1. 话题群里未 @ 且未绑定的话题 -> 静默忽略，不会当成 p2p 乱插话
+    sent_before = len(fake.sent())
+    ev_noise = _event_payload(
+        mid="om_tg_noise",
+        chat_id="oc_tg1",
+        chat_type="topic_group",
+        content={"text": "大家看下这个方案"},
+        thread_id="omt_tg_1",
+    )
+    dec_noise = fs.decode_event(ev_noise, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert dec_noise is not None and dec_noise.msg.chat_type == ce.GROUP and not dec_noise.msg.addressed_to_bot
+    channel.run_inbound({"decoded": dec_noise})
+    assert len(fake.sent()) == sent_before
+
+    # 2. 话题群里 @ 机器人激活后，同一话题内后续追问免 @ 自动回复
+    ev_at = _event_payload(
+        mid="om_tg_at",
+        chat_id="oc_tg1",
+        chat_type="topic_group",
+        content={"text": "@_user_1 帮我跟进"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        thread_id="omt_tg_2",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_at, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert "⏳ Claude Code · 运行中…" in fake.sent()[-1]["content"]
+
+    ev_fu = _event_payload(
+        mid="om_tg_fu",
+        chat_id="oc_tg1",
+        chat_type="topic_group",
+        content={"text": "再补一条细节"},
+        thread_id="omt_tg_2",
+        root_id="om_tg_at",
+        parent_id="om_tg_at",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_fu, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert fake.sent()[-1]["path"] == "/open-apis/im/v1/messages/om_tg_fu/reply"
+    assert fake.sent()[-1]["reply_in_thread"] is True

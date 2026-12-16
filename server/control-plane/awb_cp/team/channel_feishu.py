@@ -1288,7 +1288,7 @@ def decode_event(
     message_id = _str(message.get("message_id"))
     chat_id = _str(message.get("chat_id"))
     raw_chat_type = _str(message.get("chat_type")).lower()
-    chat_type = ce.GROUP if raw_chat_type == "group" else ce.P2P
+    chat_type = ce.GROUP if raw_chat_type in ("group", "topic_group") else ce.P2P
     if not message_id or not chat_id or not sender_open_id:
         return None
 
@@ -1345,8 +1345,17 @@ def enrich_inbound(
 
     quoted_items: list[dict[str, Any]] = []
     forward_items: list[dict[str, Any]] = []
+    # 飞书话题内每条普通回复都会默认把 parent_id / root_id 指向根消息；活跃话题的首条根消息已在对话上下文中，
+    # 不重复拉取引用（避免每轮重复注入首条消息及附件，并保证话题内裸发 /new、/clear 正常生效）。
+    skip_thread_root_quote = bool(
+        in_active_thread
+        and msg.thread_id
+        and decoded.parent_id
+        and decoded.root_id
+        and decoded.parent_id == decoded.root_id
+    )
 
-    if decoded.parent_id:
+    if decoded.parent_id and not skip_thread_root_quote:
         try:
             quoted_items = get_message_items(app_id, app_secret, decoded.parent_id, api_base=api_base)
         except Exception as error:  # noqa: BLE001
@@ -1399,7 +1408,7 @@ def enrich_inbound(
 
     speaker_fallback: dict[str, str] = {}
 
-    if decoded.parent_id:
+    if decoded.parent_id and not skip_thread_root_quote:
         if quoted_items:
             q_item = quoted_items[0]
             q_mid = _str(q_item.get("message_id")) or decoded.parent_id
@@ -1905,7 +1914,7 @@ class FeishuChannel:
         use_markdown = contains_markdown(out.text)
         mention_id = out.sender_id if (out.chat_type == ce.GROUP and (out.sender_name or out.result)) else ""
         reply_to = out.reply_to
-        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to))
+        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to) and bool(out.route_id))
         last_mid = ""
 
         chunks = _chunk_markdown(out.text) if use_markdown else ce.split_text(out.text, TEXT_CHAR_BUDGET)
@@ -1934,7 +1943,7 @@ class FeishuChannel:
 
     def send_files(self, out: ce.OutboundMessage, files: list[ce.FileRef], read: Callable[[str], bytes]) -> None:
         reply_to = out.reply_to
-        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to))
+        in_thread = bool(out.thread_id) or (out.chat_type == ce.GROUP and bool(reply_to) and bool(out.route_id))
         failed = False
         for f in files:
             try:
@@ -2023,7 +2032,7 @@ class FeishuChannel:
                             _STATUS_CARDS.pop(next(iter(_STATUS_CARDS)))
                         _STATUS_CARDS[(self.info.id, out.reply_to)] = (card_mid, out.engine_label)
             except Exception as error:  # noqa: BLE001
-                log.debug("feishu: send running status card failed for %s: %s", out.reply_to, error)
+                log.warning("feishu: send running status card failed for %s: %s", out.reply_to, error)
 
     def on_settled(self, out: ce.OutboundMessage, _done: bool) -> None:
         if not out.reply_to:
@@ -2218,6 +2227,16 @@ class FeishuChannel:
             write_frame(new_ack_frame(frame, ok=True))
             return
 
+        log.info(
+            "feishu ws: inbound inst=%s mid=%s chat_type=%s thread_id=%s root_id=%s parent_id=%s addressed=%s",
+            self.info.id,
+            decoded.msg.message_id,
+            decoded.msg.chat_type,
+            decoded.msg.thread_id or "-",
+            decoded.root_id or "-",
+            decoded.parent_id or "-",
+            decoded.msg.addressed_to_bot,
+        )
         assert self.slot is not None
         enqueued = self.slot.dispatcher.enqueue(decoded.msg.chat_id, {"decoded": decoded})
         write_frame(new_ack_frame(frame, ok=enqueued))
@@ -2225,7 +2244,7 @@ class FeishuChannel:
     def run_inbound(self, job: dict[str, Any]) -> None:
         decoded: DecodedEvent = job["decoded"]
         in_active_thread = False
-        if decoded.msg.chat_type == ce.GROUP and not decoded.msg.addressed_to_bot and (decoded.msg.thread_id or decoded.root_id):
+        if decoded.msg.chat_type == ce.GROUP and decoded.msg.thread_id:
             owner = getattr(self.handler, "__self__", None)
             check = getattr(owner, "is_active_thread", None)
             if callable(check):
@@ -2258,6 +2277,7 @@ class FeishuChannel:
                             chat_id=msg.chat_id,
                             text=ce.ISSUE_DISPATCH_FAILED_TEXT,
                             chat_type=msg.chat_type,
+                            thread_id=msg.thread_id,
                             reply_to=msg.message_id,
                             sender_id=msg.sender_id,
                             sender_name=msg.sender_name,
