@@ -59,6 +59,13 @@ TYPING_EMOJI = "Typing"
 JOB_TIMEOUT_SEC = 120.0
 _JOB = threading.local()
 
+RECENT_CONTEXT_SIZE = 10
+RECENT_SCAN_SIZE = 30
+MAX_RECENT_IMAGES = 5
+MAX_RECENT_TEXT_CHARS = 1000
+HISTORY_DEFAULT_LIMIT = 30
+HISTORY_MAX_LIMIT = 50
+
 _FEISHU_KNOWN_FILE_TYPES = {"opus", "mp4", "pdf", "doc", "xls", "ppt"}
 
 
@@ -821,6 +828,51 @@ def get_message_items(app_id: str, app_secret: str, message_id: str, *, api_base
     return [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
 
 
+def list_messages(
+    app_id: str,
+    app_secret: str,
+    container_id: str,
+    *,
+    container_id_type: str = "chat",
+    sort_type: str = "ByCreateTimeDesc",
+    page_size: int = RECENT_SCAN_SIZE,
+    page_token: str = "",
+    api_base: str = DEFAULT_API_BASE,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """调用飞书会话历史接口 GET /open-apis/im/v1/messages 拉取群聊或话题消息。"""
+    params: dict[str, str] = {
+        "container_id_type": container_id_type,
+        "container_id": container_id,
+        "sort_type": sort_type,
+        "page_size": str(max(1, min(int(page_size or HISTORY_DEFAULT_LIMIT), HISTORY_MAX_LIMIT))),
+    }
+    if page_token:
+        params["page_token"] = page_token
+    path = f"/open-apis/im/v1/messages?{urllib.parse.urlencode(params)}"
+    resp = feishu_api(app_id, app_secret, "GET", path, api_base=api_base)
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    raw_items = data.get("items")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    next_token = _str(data.get("page_token"))
+    has_more = bool(data.get("has_more")) and bool(next_token)
+    return items, next_token, has_more
+
+
+def _parse_ts_ms(raw: str) -> int:
+    """将飞书 10 位秒级或 13 位毫秒级时间戳统一为毫秒；非法输入返回 0。"""
+    text = raw.strip()
+    if not text or not text.isdigit():
+        return 0
+    val = int(text)
+    if val <= 0:
+        return 0
+    return val * 1000 if val < 10_000_000_000 else val
+
+
+def _escape_sender_brackets(name: str) -> str:
+    return name.replace("[", "\\[").replace("]", "\\]")
+
+
 def batch_get_user_names(
     app_id: str, app_secret: str, open_ids: list[str], *, api_base: str = DEFAULT_API_BASE
 ) -> dict[str, str]:
@@ -1166,9 +1218,14 @@ def _flatten_card_content(raw_content: str, message_id: str = "", origin: ce.Med
     return "\n".join(lines), specs
 
 
-def _assign_inline_indices(body: str, specs: list[MediaSpec]) -> None:
+def _assign_inline_indices(
+    body: str,
+    specs: list[MediaSpec],
+    *,
+    initial_counts: dict[str, int] | None = None,
+) -> None:
     """为 context+text 里的占位符依次标出出现序号，供 channel_engine._compose_input 精确定位。"""
-    counts: dict[str, int] = {}
+    counts: dict[str, int] = dict(initial_counts or {})
     for spec in specs:
         idx = counts.get(spec.placeholder, 0)
         spec.inline_index = idx
@@ -1337,7 +1394,7 @@ def enrich_inbound(
     api_base: str = DEFAULT_API_BASE,
     in_active_thread: bool = False,
 ) -> None:
-    """补充引用消息（parent_id）、合并转发（merge_forward）、发送人名称与群名，在排队工人线程中执行。"""
+    """补充近期群聊、引用消息（parent_id）、合并转发（merge_forward）、发送人名称与群名，在排队工人线程中执行。"""
     msg = decoded.msg
     # 若只是没 @ 机器人的普通群聊且不在活跃话题内，不值得浪费开放平台请求
     if msg.chat_type == ce.GROUP and not msg.addressed_to_bot and not in_active_thread:
@@ -1345,6 +1402,7 @@ def enrich_inbound(
 
     quoted_items: list[dict[str, Any]] = []
     forward_items: list[dict[str, Any]] = []
+    recent_items: list[dict[str, Any]] = []
     # 飞书话题内每条普通回复都会默认把 parent_id / root_id 指向根消息；活跃话题的首条根消息已在对话上下文中，
     # 不重复拉取引用（避免每轮重复注入首条消息及附件，并保证话题内裸发 /new、/clear 正常生效）。
     skip_thread_root_quote = bool(
@@ -1367,9 +1425,54 @@ def enrich_inbound(
         except Exception as error:  # noqa: BLE001
             log.warning("feishu enrich: get merge_forward %s failed: %s", msg.message_id, error)
 
-    # 收集需要解析名字的 open_id（触发人 + 被引用/转发消息的发送者）
+    cmd_text = msg.command_text or msg.text
+    is_new_or_clear = ce.parse_control_command(cmd_text) is not None
+    is_help_or_archive = ce.is_help_command(cmd_text) or ce.is_archive_command(cmd_text)
+    is_issue_cmd = ce.parse_issue_command(cmd_text) is not None
+    is_bare_at = (
+        not cmd_text.strip()
+        and not decoded.parent_id
+        and decoded.msg_type != "merge_forward"
+        and not decoded.media
+    )
+    should_fetch_recent = (
+        msg.chat_type == ce.GROUP
+        and msg.addressed_to_bot
+        and not in_active_thread
+        and not is_new_or_clear
+        and not is_help_or_archive
+        and not is_issue_cmd
+        and not is_bare_at
+    )
+    if should_fetch_recent:
+        try:
+            raw_recent, _, _ = list_messages(
+                app_id,
+                app_secret,
+                msg.thread_id or msg.chat_id,
+                container_id_type="thread" if msg.thread_id else "chat",
+                sort_type="ByCreateTimeDesc",
+                page_size=RECENT_SCAN_SIZE,
+                api_base=api_base,
+            )
+            cur_ts_ms = _parse_ts_ms(str(msg.extra.get("create_time") or ""))
+            skip_ids = {msg.message_id, decoded.parent_id}
+            for item in raw_recent:
+                if item.get("deleted") or _str(item.get("msg_type")) == "system":
+                    continue
+                mid = _str(item.get("message_id"))
+                if not mid or mid in skip_ids:
+                    continue
+                item_ts_ms = _parse_ts_ms(_str(item.get("create_time")))
+                if cur_ts_ms > 0 and item_ts_ms > cur_ts_ms:
+                    continue
+                recent_items.append(item)
+        except Exception as error:  # noqa: BLE001
+            log.info("feishu enrich: list recent messages failed for %s: %s", msg.chat_id, error)
+
+    # 收集需要解析名字的 open_id（触发人 + 近期群聊 + 被引用/转发消息的发送者）
     open_ids = [msg.sender_id]
-    for item in (*quoted_items, *forward_items):
+    for item in (*quoted_items, *forward_items, *recent_items):
         s = item.get("sender") if isinstance(item.get("sender"), dict) else {}
         if _str(s.get("sender_type")) != "app" and _str(s.get("id")):
             open_ids.append(_str(s["id"]))
@@ -1390,6 +1493,8 @@ def enrich_inbound(
             log.debug("feishu enrich: get_chat_name failed for %s: %s", msg.chat_id, error)
 
     context_blocks: list[str] = []
+    recent_block = ""
+    selected_recent_media: list[MediaSpec] = []
     context_media: list[MediaSpec] = []
 
     def label_for(item: dict[str, Any], index_map: dict[str, str]) -> str:
@@ -1455,15 +1560,72 @@ def enrich_inbound(
             context_blocks.append("<forwarded_messages>\n" + "\n".join(fwd_lines) + "\n</forwarded_messages>")
             msg.has_selected_context = True
 
+    if recent_items:
+        # 飞书 ByCreateTimeDesc 返回新->旧；挑选最近 N 条非空消息后恢复为旧->新顺序
+        picked_entries: list[tuple[str, str, list[MediaSpec]]] = []
+        for item in recent_items:
+            r_mid = _str(item.get("message_id"))
+            r_type = _str(item.get("msg_type"))
+            r_raw = _str((item.get("body") or {}).get("content")) if isinstance(item.get("body"), dict) else ""
+            r_body, r_specs = flatten_message(r_type, r_raw, message_id=r_mid, origin="recent")
+            if r_type in ("text", "post"):
+                r_body = resolve_mentions(
+                    r_body,
+                    [m for m in (item.get("mentions") or []) if isinstance(m, dict)],
+                    "",
+                    "",
+                )
+            r_body = r_body.strip()
+            if not r_body:
+                continue
+            if len(r_body) > MAX_RECENT_TEXT_CHARS:
+                r_body = r_body[:MAX_RECENT_TEXT_CHARS] + "…"
+            kept_specs = [s for s in r_specs if s.is_image][: r_body.count(IMAGE_PLACEHOLDER)]
+            picked_entries.append((label_for(item, speaker_fallback), r_body, kept_specs))
+            if len(picked_entries) >= RECENT_CONTEXT_SIZE:
+                break
+        picked_entries.reverse()
+        if picked_entries:
+            recent_image_budget = min(
+                MAX_RECENT_IMAGES,
+                max(0, MAX_INBOUND_MEDIA_ITEMS - len(context_media) - len(decoded.media)),
+            )
+            selected_spec_ids: set[int] = set()
+            for _, _, entry_specs in reversed(picked_entries):
+                for spec in reversed(entry_specs):
+                    if len(selected_spec_ids) >= recent_image_budget:
+                        break
+                    selected_spec_ids.add(id(spec))
+                if len(selected_spec_ids) >= recent_image_budget:
+                    break
+
+            recent_out = f'<recent_context count="{len(picked_entries)}">'
+            for sender_label, r_body, entry_specs in picked_entries:
+                safe_sender = _escape_sender_brackets(" ".join(sender_label.split()))
+                line_prefix = f"\n[{safe_sender}]: "
+                offset = (recent_out + line_prefix).count(IMAGE_PLACEHOLDER)
+                for idx, spec in enumerate(entry_specs):
+                    if id(spec) in selected_spec_ids:
+                        spec.inline_index = offset + idx
+                        selected_recent_media.append(spec)
+                recent_out += line_prefix + r_body
+            recent_block = recent_out + "\n</recent_context>"
+            context_blocks.insert(0, recent_block)
+
     if context_blocks:
         msg.context = "\n\n".join(context_blocks)
-        msg.has_selected_context = True
 
-    all_media = context_media + decoded.media
-    if all_media:
+    tail_media = context_media + decoded.media
+    if tail_media:
         combined_body = (msg.context.strip() + "\n\n" if msg.context.strip() else "") + msg.text
-        _assign_inline_indices(combined_body, all_media)
-        decoded.media = all_media
+        initial_counts: dict[str, int] = {}
+        if recent_block:
+            for spec in tail_media:
+                if spec.placeholder not in initial_counts:
+                    initial_counts[spec.placeholder] = recent_block.count(spec.placeholder)
+        _assign_inline_indices(combined_body, tail_media, initial_counts=initial_counts)
+    if selected_recent_media or tail_media:
+        decoded.media = selected_recent_media + tail_media
 
 
 def sniff_mime(data: bytes, fallback: str = "application/octet-stream") -> str:
@@ -2330,6 +2492,106 @@ class Presence:
             row.mention_count = (row.mention_count or 0) + 1
 
 
+def group_history(
+    info: ce.InstallationInfo,
+    chat_id: str,
+    _asker_id: str,
+    after: str,
+    before: str,
+    limit: int,
+) -> dict[str, Any]:
+    """实时读取飞书群聊记录（供 chat_history 工具按 page_token 分页向前回溯，遵循 /new、/clear 的 after 边界）。"""
+    app_id = str(info.config.get("app_key") or info.config.get("app_id") or "")
+    app_secret = str(info.secrets.get("app_secret") or "")
+    api_base = _api_base(info.config)
+    page_size = max(1, min(limit if limit > 0 else HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT))
+
+    items, next_token, has_more = list_messages(
+        app_id,
+        app_secret,
+        chat_id,
+        container_id_type="chat",
+        sort_type="ByCreateTimeDesc",
+        page_size=page_size,
+        page_token=before,
+        api_base=api_base,
+    )
+
+    after_ts_ms = 0
+    if after:
+        try:
+            anchor_items = get_message_items(app_id, app_secret, after, api_base=api_base)
+            if anchor_items:
+                after_ts_ms = _parse_ts_ms(_str(anchor_items[0].get("create_time")))
+        except Exception as error:  # noqa: BLE001
+            log.debug("feishu group_history: get after anchor %s failed: %s", after, error)
+
+    kept_desc: list[dict[str, Any]] = []
+    hit_after = False
+    for item in items:
+        mid = _str(item.get("message_id"))
+        if not mid:
+            continue
+        item_ts_ms = _parse_ts_ms(_str(item.get("create_time")))
+        if after and mid == after:
+            kept_desc.append(item)
+            hit_after = True
+            break
+        if after_ts_ms > 0 and item_ts_ms > 0 and item_ts_ms < after_ts_ms:
+            hit_after = True
+            break
+        if item.get("deleted") or _str(item.get("msg_type")) == "system":
+            continue
+        kept_desc.append(item)
+
+    open_ids: list[str] = []
+    for item in kept_desc:
+        s = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+        if _str(s.get("sender_type")) != "app" and _str(s.get("id")):
+            open_ids.append(_str(s["id"]))
+    names: dict[str, str] = {}
+    if open_ids:
+        try:
+            names = batch_get_user_names(app_id, app_secret, open_ids, api_base=api_base)
+        except Exception as error:  # noqa: BLE001
+            log.debug("feishu group_history: batch_get_user_names failed: %s", error)
+
+    messages: list[dict[str, Any]] = []
+    for item in reversed(kept_desc):
+        mid = _str(item.get("message_id"))
+        m_type = _str(item.get("msg_type"))
+        m_raw = _str((item.get("body") or {}).get("content")) if isinstance(item.get("body"), dict) else ""
+        body, _ = flatten_message(m_type, m_raw, message_id=mid, origin="recent")
+        if m_type in ("text", "post"):
+            body = resolve_mentions(
+                body,
+                [m for m in (item.get("mentions") or []) if isinstance(m, dict)],
+                "",
+                "",
+            )
+        s = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+        is_app = _str(s.get("sender_type")) == "app"
+        sid = _str(s.get("id"))
+        author = "Bot" if is_app else (names.get(sid) or sid)
+        messages.append(
+            {
+                "id": mid,
+                "role": "assistant" if is_app else "user",
+                "author": author,
+                "author_id": sid,
+                "text": body.strip(),
+                "ts": _str(item.get("create_time")),
+            }
+        )
+
+    return {
+        "channel_type": TYPE,
+        "next_cursor": "" if (hit_after or not has_more) else next_token,
+        "messages": messages,
+    }
+
+
 ce.FACTORIES[TYPE] = FeishuChannel
 ce.VALIDATORS[TYPE] = validate_credentials
 ce.HOOKS[TYPE] = Presence()
+ce.GROUP_HISTORY[TYPE] = group_history

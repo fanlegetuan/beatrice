@@ -1290,7 +1290,7 @@ _PAGE_SCHEMA = {
 
 
 def _live_group_history(session: Session, chat: tm.TeamChat, args: dict[str, Any]) -> dict[str, Any] | None:
-    """对话接着的是能实时读的群（泛微 E10）时，从平台读整个群（multica fork weaver/history.go）；其余为 None。"""
+    """对话接着的是能实时读的群（泛微 E10、飞书）时，从平台读整个群（multica fork weaver/history.go）；其余为 None。"""
     from awb_cp.team import channel_engine as ce
 
     binding = _channel_binding(session, chat)
@@ -1318,7 +1318,7 @@ def _register_tools(ctx: TeamContext) -> None:
     @ctx.tools.register(
         "chat_history", category="chat",
         description="Messages of the chat conversation you are running for, newest page first in chronological order "
-                    "(multica chat history). Reads only the current conversation. When it is a Weaver E10 group, "
+                    "(multica chat history). Reads only the current conversation. When it is a Weaver E10 or Feishu group, "
                     "the group is read live, including messages that did not @ you.",
         input_schema={"type": "object", "properties": dict(_PAGE_SCHEMA)})
     def chat_history(session: Session, _ctx: TeamContext, ident: RunIdentity, args: dict[str, Any]) -> Any:

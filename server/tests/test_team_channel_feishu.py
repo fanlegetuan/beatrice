@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+import urllib.parse
 from typing import Any
 
 import pytest
@@ -33,6 +34,8 @@ class FakeFeishu:
         self.token_ok = True
         self.token_expire_once = False
         self.parent_messages: dict[str, list[dict[str, Any]]] = {}
+        self.chat_messages: dict[str, list[dict[str, Any]]] = {}
+        self.list_messages_error: tuple[int, int, str] | None = None
         self.reply_error_code = 0
         self.image_upload_error: tuple[int, int, str] | None = None
         self.users = {"ou_alice": "Alice 飞书", "ou_bob": "Bob"}
@@ -140,6 +143,32 @@ class FakeFeishu:
                 {"code": 0, "data": {"items": self.reactions.get(mid, []), "has_more": False}}
             ).encode()
 
+        if (path == "/open-apis/im/v1/messages" or path.startswith("/open-apis/im/v1/messages?")) and method == "GET":
+            if self.list_messages_error is not None:
+                st, code, msg = self.list_messages_error
+                return st, {"content-type": "application/json"}, json.dumps({"code": code, "msg": msg}).encode()
+            qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+            cid = (qs.get("container_id") or [""])[0]
+            page_size = int((qs.get("page_size") or ["20"])[0])
+            token = (qs.get("page_token") or [""])[0]
+            offset = int(token.removeprefix("offset:")) if token.startswith("offset:") else 0
+            items_all = list(self.chat_messages.get(cid, []))
+            if (qs.get("sort_type") or ["ByCreateTimeAsc"])[0] == "ByCreateTimeDesc":
+                items_all = list(reversed(items_all))
+            page = items_all[offset : offset + page_size]
+            next_offset = offset + len(page)
+            has_more = next_offset < len(items_all)
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {
+                    "code": 0,
+                    "data": {
+                        "items": page,
+                        "has_more": has_more,
+                        "page_token": f"offset:{next_offset}" if has_more else "",
+                    },
+                }
+            ).encode()
+
         if path.startswith("/open-apis/im/v1/messages/") and method == "GET":
             mid = path.split("/")[5].split("?", 1)[0]
             return 200, {"content-type": "application/json"}, json.dumps(
@@ -226,6 +255,7 @@ def _event_payload(
     parent_id: str = "",
     thread_id: str = "",
     root_id: str = "",
+    create_time: str = "1700000000000",
 ) -> bytes:
     if content is None:
         content = json.dumps({"text": "你好"})
@@ -247,7 +277,7 @@ def _event_payload(
                     "parent_id": parent_id,
                     "thread_id": thread_id,
                     "root_id": root_id,
-                    "create_time": "1700000000000",
+                    "create_time": create_time,
                 },
             },
         }
@@ -1157,3 +1187,247 @@ def test_feishu_topic_group_treated_as_group_with_thread_auto_reply(fake: FakeFe
     channel.run_inbound({"decoded": fs.decode_event(ev_fu, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
     assert fake.sent()[-1]["path"] == "/open-apis/im/v1/messages/om_tg_fu/reply"
     assert fake.sent()[-1]["reply_in_thread"] is True
+
+
+def _group_item(
+    mid: str,
+    sender_id: str,
+    text: str,
+    *,
+    create_time: str,
+    msg_type: str = "text",
+    deleted: bool = False,
+    sender_type: str = "user",
+    content: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw = content if content is not None else ({"image_key": text} if msg_type == "image" else {"text": text})
+    return {
+        "message_id": mid,
+        "msg_type": msg_type,
+        "create_time": create_time,
+        "deleted": deleted,
+        "sender": {"id": sender_id, "sender_type": sender_type},
+        "body": {"content": json.dumps(raw)},
+    }
+
+
+def _list_message_calls(fake: FakeFeishu) -> list[str]:
+    return [
+        p
+        for m, p, _ in fake.calls
+        if m == "GET" and (p == "/open-apis/im/v1/messages" or p.startswith("/open-apis/im/v1/messages?"))
+    ]
+
+
+def test_feishu_group_first_at_attaches_recent_context_and_aligns_images(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    # 构造超过 10 条的群聊历史：含 deleted/system/未来消息，及 6 张图片（1..6）
+    items: list[dict[str, Any]] = [
+        _group_item("om_old_0", "ou_bob", "太早的消息不该带入", create_time="1700000000000"),
+        _group_item("om_img_1", "ou_bob", "img_r1", msg_type="image", create_time="1700000001000"),
+        _group_item("om_del", "ou_bob", "已撤回", deleted=True, create_time="1700000002000"),
+        _group_item("om_sys", "ou_bob", "进群通知", msg_type="system", create_time="1700000003000"),
+    ]
+    for i in range(2, 7):
+        items.append(_group_item(f"om_img_{i}", "ou_bob", f"img_r{i}", msg_type="image", create_time=str(1700000003000 + i * 1000)))
+    for i in range(1, 5):
+        items.append(_group_item(f"om_txt_{i}", "ou_bob", f"第{i}条排查线索", create_time=str(1700000010000 + i * 1000)))
+    items.append(_group_item("om_future", "ou_bob", "触发之后才发的消息", create_time="1700000099000"))
+    fake.chat_messages["oc_g1"] = items
+
+    # 用户本人带 1 张图，同时引用的消息带 1 张图：总上限 8，因此 recent 最多保留 5 张最新图
+    fake.parent_messages["om_q_img"] = [
+        _group_item("om_q_img", "ou_bob", "img_quote", msg_type="image", create_time="1700000009000"),
+    ]
+    ev = _event_payload(
+        mid="om_cur_at",
+        chat_id="oc_g1",
+        chat_type="group",
+        msg_type="post",
+        content={
+            "zh_cn": {
+                "content": [
+                    [{"tag": "at", "user_id": "ou_bot_1", "user_name": "小飞"}, {"tag": "text", "text": " 帮我修改这个问题"}],
+                    [{"tag": "img", "image_key": "img_cur_user"}],
+                ]
+            }
+        },
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        parent_id="om_q_img",
+        root_id="om_q_img",
+    )
+    decoded = fs.decode_event(ev, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+    assert decoded is not None
+    decoded.msg.extra["create_time"] = "1700000020000"
+    channel.run_inbound({"decoded": decoded})
+
+    with x.h.ctx.session() as s:
+        latest_msg = s.scalars(select(tm.TeamChatMessage).where(
+            tm.TeamChatMessage.role == "user"
+        ).order_by(tm.TeamChatMessage.created_at.desc(), tm.TeamChatMessage.id.desc())).first()
+        assert latest_msg is not None
+        content = latest_msg.content
+        assert '<recent_context count="10">' in content
+        assert "太早的消息不该带入" not in content
+        assert "已撤回" not in content
+        assert "进群通知" not in content
+        assert "触发之后才发的消息" not in content
+        # 顺序旧->新，最新 5 张图（img_2..img_6）被替换成 [Image: <att_id>]，第 1 张保留原始 [Image]
+        assert content.index("第1条排查线索") < content.index("第4条排查线索")
+        assert content.index("<recent_context") < content.index("> **Bob:**") < content.index("帮我修改这个问题")
+        assert "[引用图片]" in content
+        assert content.count("[Image:") == 5
+        assert "\n[Bob]: [Image]\n" in content
+        atts = list(s.scalars(select(tm.TeamAttachment).where(tm.TeamAttachment.chat_message_id == latest_msg.id)))
+        assert len(atts) == 7  # 5 recent + 1 quote + 1 user
+
+
+def test_feishu_group_skips_recent_on_commands_bare_at_and_active_thread(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    fake.chat_messages["oc_g1"] = [
+        _group_item("om_hist_1", "ou_bob", "历史闲聊", create_time="1700000001000"),
+    ]
+    calls_before = len(_list_message_calls(fake))
+
+    # 1. 纯 @、/new、/clear、/help、/archive、/issue 都不拉群历史
+    for idx, text in enumerate(("@_user_1", "@_user_1 /new", "@_user_1 /clear", "@_user_1 /help", "@_user_1 /archive", "@_user_1 /issue 修bug")):
+        ev = _event_payload(
+            mid=f"om_skip_{idx}",
+            chat_id="oc_g1",
+            chat_type="group",
+            content={"text": text},
+            mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        )
+        decoded = fs.decode_event(ev, channel.info.id, channel.bot_open_id, channel.bot_union_id)
+        assert decoded is not None
+        channel.run_inbound({"decoded": decoded})
+    assert len(_list_message_calls(fake)) == calls_before
+
+    # 2. 首次带正文 @ 开话题拉一次群历史，后续在同一活跃话题内追问不再拉主群历史
+    ev_open = _event_payload(
+        mid="om_open_thread",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 看下上面问题"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_open, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert len(_list_message_calls(fake)) == calls_before + 1
+
+    ev_followup = _event_payload(
+        mid="om_fu_1",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "补充一条日志"},
+        thread_id="omt_for_om_open_thread",
+        root_id="om_open_thread",
+        parent_id="om_open_thread",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_followup, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert len(_list_message_calls(fake)) == calls_before + 1
+
+
+def test_feishu_group_quote_dedup_and_recent_fetch_failure_graceful(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    fake.parent_messages["om_q_target"] = [
+        _group_item("om_q_target", "ou_bob", "接口 502 报错", create_time="1700000002000"),
+    ]
+    fake.chat_messages["oc_g1"] = [
+        _group_item("om_prev_1", "ou_bob", "刚发了版", create_time="1700000001000"),
+        _group_item("om_q_target", "ou_bob", "接口 502 报错", create_time="1700000002000"),
+    ]
+    ev_quote = _event_payload(
+        mid="om_at_quote",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 查一下这条"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+        parent_id="om_q_target",
+        root_id="om_q_target",
+        create_time="1700000010000",
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_quote, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    with x.h.ctx.session() as s:
+        user_msg = s.scalars(select(tm.TeamChatMessage).where(
+            tm.TeamChatMessage.role == "user"
+        ).order_by(tm.TeamChatMessage.created_at.desc(), tm.TeamChatMessage.id.desc())).first()
+        assert user_msg is not None
+        assert "刚发了版" in user_msg.content
+        assert user_msg.content.count("接口 502 报错") == 1
+
+    # 群历史拉取失败时消息依然正常投递
+    fake.list_messages_error = (400, 230027, "no permission")
+    ev_err = _event_payload(
+        mid="om_at_err",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 继续执行"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_err, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+    assert "⏳ Claude Code · 运行中…" in fake.sent()[-1]["content"]
+
+
+def test_feishu_live_group_history_tool_pagination_clear_and_prompt(fake: FakeFeishu) -> None:
+    x, channel = _setup_feishu(fake)
+    _bind_alice(x, channel, fake)
+
+    fake.chat_messages["oc_g1"] = [
+        _group_item("om_1", "ou_bob", "第一条群消息", create_time="1700000001000"),
+        _group_item("om_2", "ou_alice", "第二条群消息", create_time="1700000002000"),
+        _group_item("om_3", "ou_bot_1", "机器人回复", sender_type="app", create_time="1700000003000"),
+        _group_item("om_4", "ou_bob", "第四条群消息", create_time="1700000004000"),
+    ]
+    fake.parent_messages["om_3"] = [
+        _group_item("om_3", "ou_bot_1", "机器人回复", sender_type="app", create_time="1700000003000"),
+    ]
+
+    ev_open = _event_payload(
+        mid="om_hist_open",
+        chat_id="oc_g1",
+        chat_type="group",
+        content={"text": "@_user_1 看下历史"},
+        mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot_1", "union_id": "on_bot_1"}, "name": "小飞"}],
+    )
+    channel.run_inbound({"decoded": fs.decode_event(ev_open, channel.info.id, channel.bot_open_id, channel.bot_union_id)})
+
+    with x.h.ctx.session() as s:
+        binding = s.scalar(select(tm.TeamChannelChatBinding).where(
+            tm.TeamChannelChatBinding.installation_id == x.feishu,
+            tm.TeamChannelChatBinding.thread_id == "omt_for_om_hist_open",
+        ))
+        assert binding is not None
+        chat = s.get(tm.TeamChat, binding.chat_id)
+        assert chat is not None
+        run = s.scalar(select(tm.TeamRun).where(tm.TeamRun.chat_id == chat.id))
+        assert run is not None
+        built = x.h.ctx.services["prompts"].build(s, run)
+        assert "This is a Feishu group." in built["prompt"]
+        assert "including ones that did not @ you" in built["prompt"]
+
+        from awb_cp.team.chat import _live_group_history
+
+        page1 = _live_group_history(s, chat, {"limit": 2})
+        assert page1 is not None
+        assert [m["text"] for m in page1["messages"]] == ["机器人回复", "第四条群消息"]
+        assert page1["has_more"] is True and page1["next_cursor"]
+
+        page2 = _live_group_history(s, chat, {"before": page1["next_cursor"], "limit": 2})
+        assert page2 is not None
+        assert [m["text"] for m in page2["messages"]] == ["第一条群消息", "第二条群消息"]
+        assert page2["has_more"] is False and page2["next_cursor"] == ""
+
+        # 模拟 /clear 设定 context_start_message_id="om_3"，只返回 om_3 及之后的消息
+        binding.context_start_message_id = "om_3"
+        s.flush()
+        after_clear = _live_group_history(s, chat, {"limit": 10})
+        assert after_clear is not None
+        assert [m["id"] for m in after_clear["messages"]] == ["om_3", "om_4"]
+        assert after_clear["has_more"] is False and after_clear["next_cursor"] == ""
